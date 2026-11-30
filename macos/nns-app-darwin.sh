@@ -743,6 +743,12 @@ start_wireguard() {
   command -v wg-quick >/dev/null 2>&1 || fail 'Missing wg-quick (brew install wireguard-tools).'
   reject_hooks
   profile_ip
+  # AmneziaWG profiles carry junk-packet keys that stock WireGuard tools
+  # reject with an opaque "Line unrecognized" error; refuse up front with an
+  # actionable message instead.
+  if grep -Eqi '^[[:space:]]*(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)[[:space:]]*=' "$CONF"; then
+    fail 'This profile uses AmneziaWG obfuscation keys (Jc/Jmin/Jmax/S1/S2/H1-H4); the macOS backend runs stock WireGuard and cannot use them. If the server also accepts standard WireGuard clients, remove those lines and re-add the profile. Otherwise run this profile on a Linux nns-app engine.'
+  fi
   if ifconfig -a | awk -v ip="$VPN_IP" '$1=="inet" && $2==ip {found=1} END {exit !found}'; then
     fail "VPN address $VPN_IP is already assigned on this Mac; refusing to interfere with an existing tunnel."
   fi
@@ -2188,6 +2194,9 @@ main() {
             fail "${err:-Cannot import WireGuard profile.}"
           fi
           rm -f "$CFG_DIR/.hook-err"
+          if grep -Eqi '^[[:space:]]*(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)[[:space:]]*=' "$CFG_DIR/.incoming"; then
+            warn 'Profile contains AmneziaWG obfuscation keys (Jc/Jmin/Jmax/S1/S2/H1-H4); the macOS backend runs stock WireGuard and will refuse to start it. Remove those lines (or use a Linux engine) to connect as standard WireGuard.'
+          fi
           previous_conf=$CONF
           CONF="$CFG_DIR/.incoming"
           profile_ip

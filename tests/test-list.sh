@@ -98,4 +98,36 @@ grep -Fq 'openvpn-server' <<<"$output" || fail 'CLI list lacks server type'
 grep -Fq 'mlvpn' <<<"$(main list gateways)" || fail 'list gateways missing server'
 grep -Fq 'mlvpn' <<<"$(main list gateway)" || fail 'legacy gateway alias broken'
 grep -Fq 'mlvpn' <<<"$(main list all)" || fail 'list all missing server'
+
+# Started apps: connectivity probes must run in parallel, announce progress
+# on stderr, and never leak the probe token into the rows.
+mkdir -p "$BASE_DIR/fulla" "$BASE_DIR/splita" "$BASE_DIR/stoppeda"
+for a in fulla splita stoppeda; do
+    printf 'x\n' >"$(cfg_file "$a")"
+done
+(
+    app_is_started() { [[ "$1" == fulla || "$1" == splita ]]; }
+    app_split_tunnel() { [[ "$1" == splita ]]; }
+    vpn_route_ready() { [[ "$1" == fulla ]]; }
+    wait_online() { return 0; }
+    vpn_local_ipv4() { printf '10.0.0.2\n'; }
+    runtime_via_for_app() { printf 'host\n'; }
+    cfg_read_value() { [[ "$2" == NS_NAME ]] && printf 'ns1\n'; }
+    ip() { shift 3; "$@"; }
+    curl() { printf '9.9.9.9\n'; }
+    EXTERNAL_IP_URL='https://example.invalid/cdn-cgi/trace'
+    list_local_instance_records 2>"$TEST_TMP/probe.err" >"$TEST_TMP/probe.rows"
+)
+grep -Fq 'Checking tunnel connectivity' "$TEST_TMP/probe.err" ||
+    fail 'no progress notice on stderr during probes'
+grep -Fq 'fulla|vpn-client/ovpn|started|host|test | 10.0.0.2 -> 9.9.9.9|local' "$TEST_TMP/probe.rows" ||
+    fail "full-tunnel probe result missing: $(cat "$TEST_TMP/probe.rows")"
+grep -Fq 'splita|vpn-client/ovpn|started|host|test | 10.0.0.2 -> split routes ready|local' "$TEST_TMP/probe.rows" ||
+    fail 'split-tunnel probe result missing'
+grep -Fq 'stoppeda|vpn-client/ovpn|stopped|host|test | -|local' "$TEST_TMP/probe.rows" ||
+    fail 'stopped app row missing'
+if grep -Fq '@EXTERNAL:' "$TEST_TMP/probe.rows"; then
+    fail "probe token leaked into rows: $(cat "$TEST_TMP/probe.rows")"
+fi
+
 printf 'Unified inventory tests passed.\n'

@@ -58,6 +58,9 @@ grep -Fq 'ps -o pid=' "$ROOT/nns-app-darwin.sh" || {
 grep -Fq 'chmod 644 "$RUNSTATE/ovpn_lstart"' "$ROOT/nns-app-darwin.sh" || {
   echo 'engine identity file is not owner-readable' >&2; exit 1
 }
+grep -Fq 'AmneziaWG obfuscation keys' "$ROOT/nns-app-darwin.sh" || {
+  echo 'macOS backend does not reject AmneziaWG profiles clearly' >&2; exit 1
+}
 grep -Fq 'chmod 644 "$RUNSTATE/ovpn.log"' "$ROOT/nns-app-darwin.sh" || {
   echo 'engine log is not owner-readable' >&2; exit 1
 }

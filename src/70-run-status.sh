@@ -1887,6 +1887,9 @@ list_instance_header() {
 list_local_instance_records() {
     local dir app profile vpn_type status via local_ip external online
     local gateway record kind state endpoint active revoked connected source app_type
+    local -A probe_kind=() probe_pid=() probe_file=()
+    local -a probe_apps=()
+    local out='' papp val ns tmpf
     shopt -s nullglob
     for dir in "$BASE_DIR"/*; do
         [[ -d "$dir" ]] || continue
@@ -1921,20 +1924,55 @@ list_local_instance_records() {
             fi
             local_ip=$(vpn_local_ipv4 "$app" 2>/dev/null || true)
             [[ -n "$local_ip" ]] || local_ip=-
-            external=''
             if app_split_tunnel "$app"; then
-                if wait_online "$app" 1; then external="split routes ready"; else external="split route not ready"; fi
+                # Resolved in the probe pass; the row carries a token so the
+                # slow checks never delay rendering of the rest.
+                online="$profile | $local_ip -> @EXTERNAL:$app@"
+                probe_kind[$app]=split
+                probe_apps+=("$app")
             elif vpn_route_ready "$app"; then
-                local ns
+                online="$profile | $local_ip -> @EXTERNAL:$app@"
+                probe_kind[$app]=full
                 ns=$(cfg_read_value "$app" NS_NAME 2>/dev/null || true)
-                external=$(ip netns exec "$ns" curl -4fsS \
-                           --connect-timeout 2 --max-time 4 "$EXTERNAL_IP_URL" 2>/dev/null || true)
+                tmpf=$(mktemp)
+                probe_file[$app]=$tmpf
+                ( ip netns exec "$ns" curl -4fsS \
+                    --connect-timeout 2 --max-time 4 "$EXTERNAL_IP_URL" \
+                    >"$tmpf" 2>/dev/null ) &
+                probe_pid[$app]=$!
+                probe_apps+=("$app")
+            else
+                online="$profile | $local_ip -> offline"
             fi
-            [[ -n "$external" ]] || external=offline
-            online="$profile | $local_ip -> $external"
         fi
-        printf '%s|%s|%s|%s|%s|local\n' "$app" "$app_type" "$status" "$via" "$online"
+        out+="$app|$app_type|$status|$via|$online|local"$'\n'
     done
+
+    # Resolve the connectivity probes. Full-tunnel probes already run in
+    # parallel in the background, so N apps cost ~6s total, not 6s each;
+    # announce the pause instead of leaving the CLI looking hung.
+    if (( ${#probe_apps[@]} )); then
+        printf 'Checking tunnel connectivity of running apps (a few seconds)…\n' >&2
+        for papp in "${probe_apps[@]}"; do
+            case "${probe_kind[$papp]}" in
+                split)
+                    if wait_online "$papp" 1; then
+                        val='split routes ready'
+                    else
+                        val='split route not ready'
+                    fi
+                    ;;
+                full)
+                    wait "${probe_pid[$papp]}" 2>/dev/null || true
+                    val=$(cat "${probe_file[$papp]}" 2>/dev/null || true)
+                    rm -f "${probe_file[$papp]}"
+                    [[ -n "$val" ]] || val=offline
+                    ;;
+            esac
+            out=${out//"@EXTERNAL:$papp@"/"$val"}
+        done
+    fi
+
     for dir in "$GATEWAY_BASE_DIR"/*; do
         [[ -f "$dir/gateway.cfg" ]] || continue
         gateway=${dir##*/}
@@ -1947,9 +1985,10 @@ list_local_instance_records() {
         else
             app_type=openvpn-gateway
         fi
-        printf '%s|%s|%s|%s|%s|local\n' "$gateway" "$app_type" "$state" "$via" "$endpoint"
+        out+="$gateway|$app_type|$state|$via|$endpoint|local"$'\n'
     done
     shopt -u nullglob
+    printf '%s' "$out"
 }
 
 list_instance_record_print() {
