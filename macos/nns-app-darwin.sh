@@ -823,7 +823,7 @@ start_wireguard() {
   [ "$ready" = 1 ] || fail 'WireGuard control socket failed to become ready.'
   wg-quick strip "$CONF" | wg setconf "$UTUN" /dev/stdin || fail 'WireGuard profile configuration failed.'
   ifconfig "$UTUN" inet "$VPN_IP/32" "$VPN_IP" alias || fail 'Cannot assign tunnel IP.'
-  ifconfig "$UTUN" mtu 1420 up || fail 'Cannot enable utun.'
+  ifconfig "$UTUN" mtu "$(wg_profile_mtu)" up || fail 'Cannot enable utun.'
   finish_scoped_start "$default_before"
   info "Started $APP (wireguard): $UTUN ($VPN_IP), host default $default_before unchanged."
 }
@@ -886,7 +886,7 @@ start_amneziawg() {
   awg_strip_profile "$CONF" | "$LIBEXEC/amnezia/awg" setconf "$UTUN" /dev/stdin ||
     fail 'AmneziaWG profile configuration failed.'
   ifconfig "$UTUN" inet "$VPN_IP/32" "$VPN_IP" alias || fail 'Cannot assign tunnel IP.'
-  ifconfig "$UTUN" mtu 1420 up || fail 'Cannot enable utun.'
+  ifconfig "$UTUN" mtu "$(wg_profile_mtu)" up || fail 'Cannot enable utun.'
   finish_scoped_start "$default_before"
   info "Started $APP (amneziawg): $UTUN ($VPN_IP), host default $default_before unchanged."
 }
@@ -1731,6 +1731,29 @@ tunnel_nets_for_app() {
       ' "$CONF"
       ;;
     *) return 0 ;;
+  esac
+}
+
+# The profile's MTU (wg-quick key), validated; 1420 when unset. The engine
+# interface must not exceed the tunnel path MTU or large TCP segments get
+# blackholed while small packets keep flowing.
+wg_profile_mtu() {
+  local mtu
+  mtu=$(awk -F= '
+    /^[[:space:]]*MTU[[:space:]]*=/ {
+      gsub(/[[:space:]]+/, "", $2)
+      if ($2 ~ /^[0-9]+$/) print $2
+      exit
+    }
+  ' "$CONF")
+  case "$mtu" in
+    ''|*[!0-9]*) printf '1420
+' ;;
+    *)
+      [ "$mtu" -ge 576 ] && [ "$mtu" -le 9000 ] || mtu=1420
+      printf '%s
+' "$mtu"
+      ;;
   esac
 }
 

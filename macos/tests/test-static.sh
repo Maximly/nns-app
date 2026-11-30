@@ -855,6 +855,26 @@ S
   grep -Fq 'nets-ok' <<<"$nets_check" || {
     echo "tunnel nets checks failed: $nets_check" >&2; exit 1
   }
+  # wg_profile_mtu: honor the profile MTU, reject junk, default 1420.
+  rm -rf "$T/mtu"; mkdir -p "$T/mtu"
+  mtu_check=$(bash -c '
+    set -e
+    cli_script=$1
+    cli_state=$2
+    set --
+    source "$cli_script" >/dev/null
+    CONF="$cli_state/p.conf"
+    printf "MTU = 1280\n" >"$CONF"
+    [ "$(wg_profile_mtu)" = 1280 ] || { echo "mtu-not-read" >&2; exit 1; }
+    printf "MTU = 99\n" >"$CONF"
+    [ "$(wg_profile_mtu)" = 1420 ] || { echo "mtu-not-clamped" >&2; exit 1; }
+    : >"$CONF"
+    [ "$(wg_profile_mtu)" = 1420 ] || { echo "mtu-default-wrong" >&2; exit 1; }
+    echo "mtu-ok"
+  ' bash "$ROOT/nns-app-darwin.sh" "$T/mtu")
+  grep -Fq 'mtu-ok' <<<"$mtu_check" || {
+    echo "mtu checks failed: $mtu_check" >&2; exit 1
+  }
   for forbidden in 'networksetup' 'scutil' 'pfctl' 'route -n add -inet default'; do
     if grep -Fq "$forbidden" "$HOOK"; then
       echo "oc-hook contains a host-affecting command: $forbidden" >&2; exit 1
