@@ -6,6 +6,11 @@ set -euo pipefail
 umask 077
 PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:/opt/homebrew/bin:/usr/local/bin"
 export PATH
+# AmneziaWG build pins (mirror the Linux add-on installer).
+readonly NNS_AWG_GO_TAG="v3.1.20260828"
+readonly NNS_AWG_TOOLS_TAG="v3.1.20260812"
+readonly NNS_AWG_GO_REPO="https://github.com/amnezia-vpn/amneziawg-go.git"
+readonly NNS_AWG_TOOLS_REPO="https://github.com/amnezia-vpn/amneziawg-tools.git"
 SELF=$0
 # Repo-root VERSION is the source of truth. build.sh substitutes the
 # @@NNS_VERSION@@ token when embedding this script. An unsubstituted value
@@ -65,7 +70,8 @@ app_paths() {
   case "$APP_TYPE" in
     openvpn) CONF="$CFG_DIR/profile.ovpn" ;;
     anyconnect) CONF="$CFG_DIR/profile.oc" ;;
-    wireguard|*) APP_TYPE=wireguard; CONF="$CFG_DIR/profile.conf" ;;
+    wireguard|amneziawg) CONF="$CFG_DIR/profile.conf" ;;
+    *) APP_TYPE=wireguard; CONF="$CFG_DIR/profile.conf" ;;
   esac
 }
 require_profile() {
@@ -75,6 +81,7 @@ app_type_label() {
   case "${1:-$APP_TYPE}" in
     openvpn) printf 'vpn-client/ovpn' ;;
     anyconnect) printf 'vpn-client/oc' ;;
+    amneziawg) printf 'vpn-client/awg' ;;
     *) printf 'vpn-client/wg' ;;
   esac
 }
@@ -87,6 +94,11 @@ detect_profile_kind() {
     *.conf)
       if grep -Eq '^[[:space:]]*\[Interface\]' "$path" &&
          grep -Eiq '^[[:space:]]*PrivateKey[[:space:]]*=' "$path"; then
+        # AmneziaWG junk-packet keys mark an awg profile; everything else
+        # with an [Interface] is stock WireGuard.
+        if grep -Eqi '^[[:space:]]*(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)[[:space:]]*=' "$path"; then
+          printf 'amneziawg'; return
+        fi
         printf 'wireguard'; return
       fi
       if grep -Eiq '^[[:space:]]*remote[[:space:]]+' "$path"; then
@@ -100,8 +112,14 @@ detect_profile_kind() {
   fail 'Unrecognized profile; use a WireGuard .conf, OpenVPN .ovpn or AnyConnect .oc file.'
 }
 require_admin() {
-  [ "$(id -u)" -eq 0 ] || fail 'Use sudo nns-app start|stop|recover <app>. Other commands run without sudo.'
-  [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] || fail 'Use sudo from the app owner account.'
+  # Auto-elevate the same way the Linux engine does: re-exec the exact
+  # original command line through sudo, which prompts on the terminal when
+  # needed. The app-owner guard below keeps root-login sessions out.
+  [ "$(id -u)" -eq 0 ] || {
+    exec sudo "${0}" ${NNS_ORIG_ARGS[@]+"${NNS_ORIG_ARGS[@]}"}
+  }
+  [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] ||
+    fail 'Use sudo from the app owner account.'
 }
 read_runtime() {
   [ -f "$RUNSTATE/ready" ] || fail "App '$APP' not running (use sudo nns-app start $APP)."
@@ -177,7 +195,7 @@ engine_alive_in() {
       # No recorded start time (older state): verify the process is still
       # a VPN engine by its command line, not by the timestamp string.
       ps -o command= -p "$pid" 2>/dev/null |
-        grep -Eqi 'openconnect|openvpn|wireguard-go' || return 1
+        grep -Eqi 'openconnect|openvpn|wireguard-go|amneziawg-go' || return 1
     fi
     return 0
   done
@@ -583,7 +601,7 @@ selected_dns() {
     cat "$CFG_DIR/dns_ipv4"
   elif [ "$APP_TYPE" = anyconnect ] && [ -f "$RUNSTATE/oc_dns" ]; then
     cat "$RUNSTATE/oc_dns"
-  elif [ "$APP_TYPE" = wireguard ] && [ -f "$CONF" ]; then
+  elif { [ "$APP_TYPE" = wireguard ] || [ "$APP_TYPE" = amneziawg ]; } && [ -f "$CONF" ]; then
     profile_dns
   fi
 }
@@ -667,7 +685,7 @@ cleanup_state() {
     local pid
     pid=$(cat "$RUNSTATE/wg_pid")
     case "$pid" in ''|*[!0-9]*) fail 'Invalid WireGuard engine PID.';; esac
-    if ps -p "$pid" -o command= 2>/dev/null | grep -E -q 'wireguard-go.*-f[[:space:]]+utun'; then
+    if ps -p "$pid" -o command= 2>/dev/null | grep -E -q '(wireguard-go|amneziawg-go).*-f[[:space:]]+utun'; then
       kill "$pid" 2>/dev/null || true
     fi
   fi
@@ -764,6 +782,7 @@ start_wireguard() {
   WG_TUN_NAME_FILE="$RUNSTATE/new_utun" wireguard-go -f utun </dev/null >"$RUNSTATE/wg.log" 2>&1 &
   pid=$!
   printf '%s\n' "$pid" > "$RUNSTATE/wg_pid"
+  chmod 644 "$RUNSTATE/wg_pid" 2>/dev/null || true
   ps -o lstart= -p "$pid" 2>/dev/null > "$RUNSTATE/wg_lstart" || true
   chmod 644 "$RUNSTATE/wg_lstart" 2>/dev/null || true
   UTUN=''
@@ -784,6 +803,67 @@ start_wireguard() {
   ifconfig "$UTUN" mtu 1420 up || fail 'Cannot enable utun.'
   finish_scoped_start "$default_before"
   info "Started $APP (wireguard): $UTUN ($VPN_IP), host default $default_before unchanged."
+}
+# Feed a normalized .conf to `awg setconf`: keep every protocol key
+# (including the AmneziaWG Jc/Jmin/Jmax/S1/S2/H1-H4 junk-packet keys) but
+# drop the wg-quick-only [Interface] options the setconf parser rejects.
+awg_strip_profile() {
+  awk '
+    BEGIN { in_iface=0 }
+    /^[[:space:]]*\[Interface\][[:space:]]*$/ { in_iface=1; print; next }
+    /^[[:space:]]*\[Peer\][[:space:]]*$/ { in_iface=0; print; next }
+    in_iface {
+      k=$0
+      sub(/=.*/, "", k)
+      gsub(/[[:space:]]/, "", k)
+      if (k ~ /^(Address|DNS|MTU|Table|PreUp|PostUp|PreDown|PostDown|SaveConfig)$/) next
+    }
+    { print }
+  ' "$1"
+}
+start_amneziawg() {
+  local default_before=$1 pid it ready=0
+  [ -x "$LIBEXEC/amnezia/awg" ] && [ -x "$LIBEXEC/amnezia/amneziawg-go" ] ||
+    fail 'Missing AmneziaWG tools; install them with: nns-app --install amnezia'
+  reject_hooks
+  profile_ip
+  if ifconfig -a | awk -v ip="$VPN_IP" '$1=="inet" && $2==ip {found=1} END {exit !found}'; then
+    fail "VPN address $VPN_IP is already assigned on this Mac; refusing to interfere with an existing tunnel."
+  fi
+  local other
+  for other in "$USER_RUNTIME"/*; do
+    [ -f "$other/ready" ] || continue
+    if [ "$(cat "$other/vpn_ip")" = "$VPN_IP" ]; then
+      fail "VPN address $VPN_IP is already used by another managed tunnel."
+    fi
+  done
+  prepare_runtime "$default_before"
+  printf '%s\n' "$VPN_IP" > "$RUNSTATE/vpn_ip"; chmod 644 "$RUNSTATE/vpn_ip"
+  WG_TUN_NAME_FILE="$RUNSTATE/new_utun" "$LIBEXEC/amnezia/amneziawg-go" -f utun </dev/null >"$RUNSTATE/wg.log" 2>&1 &
+  pid=$!
+  printf '%s\n' "$pid" > "$RUNSTATE/wg_pid"
+  chmod 644 "$RUNSTATE/wg_pid" 2>/dev/null || true
+  ps -o lstart= -p "$pid" 2>/dev/null > "$RUNSTATE/wg_lstart" || true
+  chmod 644 "$RUNSTATE/wg_lstart" 2>/dev/null || true
+  UTUN=''
+  for it in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if [ -s "$RUNSTATE/new_utun" ]; then UTUN=$(cat "$RUNSTATE/new_utun"); break; fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  case "$UTUN" in utun[0-9]*) ;; *) tail -25 "$RUNSTATE/wg.log" >&2; fail 'AmneziaWG failed to allocate utun.';; esac
+  for it in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if "$LIBEXEC/amnezia/awg" show "$UTUN" >/dev/null 2>&1; then ready=1; break; fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  [ "$ready" = 1 ] || fail 'AmneziaWG control socket failed to become ready.'
+  awg_strip_profile "$CONF" | "$LIBEXEC/amnezia/awg" setconf "$UTUN" /dev/stdin ||
+    fail 'AmneziaWG profile configuration failed.'
+  ifconfig "$UTUN" inet "$VPN_IP/32" "$VPN_IP" alias || fail 'Cannot assign tunnel IP.'
+  ifconfig "$UTUN" mtu 1420 up || fail 'Cannot enable utun.'
+  finish_scoped_start "$default_before"
+  info "Started $APP (amneziawg): $UTUN ($VPN_IP), host default $default_before unchanged."
 }
 # Best-effort TCP probe of the first remote= in an .ovpn (used before start).
 ovpn_tcp_remote() {
@@ -1583,6 +1663,7 @@ start_app() {
   case "$APP_TYPE" in
     openvpn) start_openvpn "$default_before" ;;
     anyconnect) start_anyconnect "$default_before" ;;
+    amneziawg) start_amneziawg "$default_before" ;;
     *) start_wireguard "$default_before" ;;
   esac
   rollback=0
@@ -2082,6 +2163,55 @@ git_via() {
   git config --local --replace-all nnsGitVia.activeApp "$APP"
   info "Repository SSH now uses nns-app $APP. Use git-via - to restore."
 }
+# Build and install the AmneziaWG userspace tools (awg + amneziawg-go) from
+# the same pinned source tags the Linux add-on uses. Upstream publishes no
+# macOS binaries, so the Mac builds them locally with clang and Go.
+install_amnezia_macos() {
+  require_admin
+  command -v git >/dev/null 2>&1 || fail 'git is required (install the Xcode Command Line Tools).'
+  command -v clang >/dev/null 2>&1 || fail 'clang is required (install the Xcode Command Line Tools).'
+  command -v make >/dev/null 2>&1 || fail 'make is required (install the Xcode Command Line Tools).'
+  command -v brew >/dev/null 2>&1 || fail 'Homebrew is required to build AmneziaWG on macOS.'
+  if ! command -v go >/dev/null 2>&1; then
+    info 'Installing the Go build dependency via Homebrew…'
+    # Homebrew refuses to run as root; delegate to the invoking user.
+    sudo -u "${SUDO_USER:?}" -H brew install go ||
+      fail 'Could not install Go via Homebrew.'
+  fi
+  if [ -x "$LIBEXEC/amnezia/awg" ] && [ -x "$LIBEXEC/amnezia/amneziawg-go" ] &&
+     [ "$(cat "$LIBEXEC/amnezia/.version" 2>/dev/null || true)" = "tools=$NNS_AWG_TOOLS_TAG go=$NNS_AWG_GO_TAG" ]; then
+    info "AmneziaWG tools=$NNS_AWG_TOOLS_TAG go=$NNS_AWG_GO_TAG are already installed."
+    return 0
+  fi
+  info "Building AmneziaWG from pinned sources (a few minutes)…"
+  info "External sources: $NNS_AWG_TOOLS_REPO ($NNS_AWG_TOOLS_TAG), $NNS_AWG_GO_REPO ($NNS_AWG_GO_TAG)."
+  local build_dir
+  build_dir=$(mktemp -d /tmp/nns-amnezia-mac.XXXXXXXX) || fail 'Cannot create a private build directory.'
+  chmod 0700 "$build_dir"
+  (
+    set -Eeuo pipefail
+    trap 'rm -rf -- "$build_dir"' EXIT
+    info 'Cloning the pinned AmneziaWG sources…'
+    git -c advice.detachedHead=false clone --quiet --depth 1 \
+      --branch "$NNS_AWG_TOOLS_TAG" "$NNS_AWG_TOOLS_REPO" "$build_dir/tools"
+    git -c advice.detachedHead=false clone --quiet --depth 1 \
+      --branch "$NNS_AWG_GO_TAG" "$NNS_AWG_GO_REPO" "$build_dir/go-src"
+    [ "$(git -C "$build_dir/tools" describe --tags --exact-match 2>/dev/null)" = "$NNS_AWG_TOOLS_TAG" ] ||
+      fail 'Unexpected AmneziaWG tools revision.'
+    [ "$(git -C "$build_dir/go-src" describe --tags --exact-match 2>/dev/null)" = "$NNS_AWG_GO_TAG" ] ||
+      fail 'Unexpected AmneziaWG Go revision.'
+    info 'Compiling awg and amneziawg-go…'
+    make -C "$build_dir/tools/src" -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" wg
+    ( cd "$build_dir/go-src" && make )
+    install -d -o root -g wheel -m 0755 "$LIBEXEC/amnezia"
+    install -o root -g wheel -m 0755 "$build_dir/tools/src/wg" "$LIBEXEC/amnezia/awg"
+    install -o root -g wheel -m 0755 "$build_dir/go-src/amneziawg-go" "$LIBEXEC/amnezia/amneziawg-go"
+    printf 'tools=%s go=%s\n' "$NNS_AWG_TOOLS_TAG" "$NNS_AWG_GO_TAG" > "$LIBEXEC/amnezia/.version"
+    chmod 644 "$LIBEXEC/amnezia/.version"
+  ) || fail 'AmneziaWG build failed.'
+  info "Installed AmneziaWG (awg, amneziawg-go) into $LIBEXEC/amnezia."
+}
+
 usage() {
   cat <<USAGE
 nns-app $VERSION macOS (experimental IPv4 WireGuard/OpenVPN/AnyConnect client)
@@ -2091,7 +2221,9 @@ nns-app $VERSION macOS (experimental IPv4 WireGuard/OpenVPN/AnyConnect client)
                                          or AnyConnect/OpenConnect (.oc)
   nns-app dns <name> <IPv4|off>          Override private per-app DNS (no host DNS changes)
   nns-app oc-login <name>                Authenticate AnyConnect and save the session cookie
-  sudo nns-app start <name>              Start tunnel (wireguard-go, openvpn or openconnect) + scoped utun
+  sudo nns-app start <name>              Start tunnel (wireguard-go/amneziawg-go, openvpn or openconnect) + scoped utun
+                                          (privileged commands self-elevate via a sudo prompt)
+  sudo nns-app --install amnezia         Build AmneziaWG tools from pinned sources (add-on backend)
   sudo nns-app restart [<name>]          Stop (if running) and start again; no name restarts all running apps
   nns-app run <name> [--] command...     Run command; auto-bind SIP tools (ping/nc/ssh/curl/wget/…)
   nns-app status <name> | list [apps]
@@ -2111,16 +2243,26 @@ passwd=, authgroup=, token-mode=/token-secret=, optional inline <cert>/<key>
 blocks, and route-mode=split|full. openconnect's vpnc-script is replaced by a
 nns-app hook, so host DNS, PF and the host default route stay untouched.
 
-NOT supported on macOS: AmneziaWG, namespace inheritance, gateway/server, remote
+NOT supported on macOS: namespace inheritance, gateway/server, remote
 orchestration, arbitrary socket isolation, IPv6, UDP apps.
 No PF, Unix group, host default-route, or host DNS settings are changed.
 USAGE
 }
 main() {
   is_darwin || fail 'macOS backend only; Linux uses install_linux.'
+  NNS_ORIG_ARGS=( "$@" )
   case "${1:-}" in
     -V|--version|version) echo "nns-app $VERSION (macOS)"; return;;
     ''|-h|--help|help) usage; return;;
+    --install)
+      case "${2:-}" in
+        amnezia) require_admin; install_amnezia_macos ;;
+        openconnect) die 'On macOS install openconnect with: brew install openconnect' ;;
+        wireguard) die 'On macOS install WireGuard with: brew install wireguard-go wireguard-tools' ;;
+        *) die 'Usage: nns-app --install amnezia|openconnect|wireguard' ;;
+      esac
+      return
+      ;;
   esac
   local cmd=$1
   shift
@@ -2187,15 +2329,15 @@ main() {
             info "Imported OpenVPN profile into $APP."
           fi
           ;;
-        wireguard)
+        wireguard|amneziawg)
           if ! hook_dns=$(normalize_wg_profile "$CFG_DIR/.incoming" 2>"$CFG_DIR/.hook-err"); then
             err=$(cat "$CFG_DIR/.hook-err" 2>/dev/null || true)
             rm -f "$CFG_DIR/.incoming" "$CFG_DIR/.hook-err"
             fail "${err:-Cannot import WireGuard profile.}"
           fi
           rm -f "$CFG_DIR/.hook-err"
-          if grep -Eqi '^[[:space:]]*(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)[[:space:]]*=' "$CFG_DIR/.incoming"; then
-            warn 'Profile contains AmneziaWG obfuscation keys (Jc/Jmin/Jmax/S1/S2/H1-H4); the macOS backend runs stock WireGuard and will refuse to start it. Remove those lines (or use a Linux engine) to connect as standard WireGuard.'
+          if [ "$kind" = wireguard ] && grep -Eqi '^[[:space:]]*(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)[[:space:]]*=' "$CFG_DIR/.incoming"; then
+            warn 'Profile contains AmneziaWG obfuscation keys; the macOS backend needs the AmneziaWG tools to start it. Install them with: nns-app --install amnezia'
           fi
           previous_conf=$CONF
           CONF="$CFG_DIR/.incoming"
@@ -2204,14 +2346,22 @@ main() {
           dest="$CFG_DIR/profile.conf"
           rm -f "$CFG_DIR/profile.ovpn" "$CFG_DIR/profile.oc" "$CFG_DIR/cookie"
           mv -f "$CFG_DIR/.incoming" "$dest"
-          printf 'wireguard\n' > "$TYPE_FILE"
+          printf '%s\n' "$kind" > "$TYPE_FILE"
           chmod 600 "$dest" "$TYPE_FILE"
           if [ -n "$hook_dns" ]; then
             printf '%s\n' "$hook_dns" > "$CFG_DIR/dns_ipv4"
             chmod 600 "$CFG_DIR/dns_ipv4"
-            info "Imported WireGuard profile into $APP (IP $VPN_IP, DNS $hook_dns from resolvectl hooks; hooks not executed)."
+            if [ "$kind" = amneziawg ]; then
+              info "Imported AmneziaWG profile into $APP (IP $VPN_IP, DNS $hook_dns from resolvectl hooks; hooks not executed)."
+            else
+              info "Imported WireGuard profile into $APP (IP $VPN_IP, DNS $hook_dns from resolvectl hooks; hooks not executed)."
+            fi
           else
-            info "Imported WireGuard profile into $APP (IP $VPN_IP)."
+            if [ "$kind" = amneziawg ]; then
+              info "Imported AmneziaWG profile into $APP (IP $VPN_IP)."
+            else
+              info "Imported WireGuard profile into $APP (IP $VPN_IP)."
+            fi
           fi
           ;;
         anyconnect)

@@ -58,8 +58,29 @@ grep -Fq 'ps -o pid=' "$ROOT/nns-app-darwin.sh" || {
 grep -Fq 'chmod 644 "$RUNSTATE/ovpn_lstart"' "$ROOT/nns-app-darwin.sh" || {
   echo 'engine identity file is not owner-readable' >&2; exit 1
 }
+[ "$(grep -c 'chmod 644 "$RUNSTATE/wg_pid"' "$ROOT/nns-app-darwin.sh")" -eq 2 ] || {
+  echo 'wg_pid is not owner-readable in both wg backends' >&2; exit 1
+}
 grep -Fq 'AmneziaWG obfuscation keys' "$ROOT/nns-app-darwin.sh" || {
   echo 'macOS backend does not reject AmneziaWG profiles clearly' >&2; exit 1
+}
+grep -Fq 'install_amnezia_macos' "$ROOT/nns-app-darwin.sh" || {
+  echo 'macOS lacks the AmneziaWG source installer' >&2; exit 1
+}
+grep -Fq 'vpn-client/awg' "$ROOT/nns-app-darwin.sh" || {
+  echo 'amneziawg type label missing' >&2; exit 1
+}
+grep -Fq 'amneziawg-go' "$ROOT/nns-app-darwin.sh" || {
+  echo 'amneziawg-go backend missing' >&2; exit 1
+}
+grep -Fq 'awg_strip_profile' "$ROOT/nns-app-darwin.sh" || {
+  echo 'awg profile strip helper missing' >&2; exit 1
+}
+grep -Fq 'exec sudo "${0}"' "$ROOT/nns-app-darwin.sh" || {
+  echo 'privileged commands no longer self-elevate' >&2; exit 1
+}
+grep -Fq 'sudo -u "${SUDO_USER:?}" -H brew install go' "$ROOT/nns-app-darwin.sh" || {
+  echo 'brew is not delegated to the invoking user' >&2; exit 1
 }
 grep -Fq 'chmod 644 "$RUNSTATE/ovpn.log"' "$ROOT/nns-app-darwin.sh" || {
   echo 'engine log is not owner-readable' >&2; exit 1
@@ -727,6 +748,69 @@ if [ "$(uname -s)" = Darwin ]; then
   ' bash "$ROOT/nns-app-darwin.sh" "$T/engine-conflict")
   grep -Fq 'conflict-resolver-ok' <<<"$conflict_check" || {
     echo "conflict resolver checks failed: $conflict_check" >&2; exit 1
+  }
+  # AmneziaWG: profiles with junk-packet keys classify as awg; the strip
+  # helper keeps protocol keys and drops wg-quick-only [Interface] options.
+  rm -rf "$T/awg-detect"; mkdir -p "$T/awg-detect"
+  awg_check=$(bash -c '
+    set -e
+    cli_script=$1
+    cli_state=$2
+    set --
+    source "$cli_script" >/dev/null
+    cat >"$cli_state/junk.conf" <<S
+[Interface]
+PrivateKey = aBc=
+Address = 10.9.0.2/32
+Jc = 3
+Jmin = 50
+S1 = 10
+H1 = 1
+[Peer]
+PublicKey = x=
+Endpoint = 1.2.3.4:443
+AllowedIPs = 0.0.0.0/0
+S
+    [ "$(detect_profile_kind "$cli_state/junk.conf")" = amneziawg ] || { echo "junk-not-awg" >&2; exit 1; }
+    cat >"$cli_state/plain.conf" <<S
+[Interface]
+PrivateKey = aBc=
+Address = 10.9.0.2/32
+S
+    [ "$(detect_profile_kind "$cli_state/plain.conf")" = wireguard ] || { echo "plain-not-wg" >&2; exit 1; }
+    stripped=$(awg_strip_profile "$cli_state/junk.conf")
+    printf "%s\n" "$stripped" | grep -Fq "Jc = 3" || { echo "junk-key-lost" >&2; exit 1; }
+    printf "%s\n" "$stripped" | grep -Fq "PrivateKey = aBc=" || { echo "private-key-lost" >&2; exit 1; }
+    printf "%s\n" "$stripped" | grep -Fq "Endpoint = 1.2.3.4:443" || { echo "peer-lost" >&2; exit 1; }
+    if printf "%s\n" "$stripped" | grep -Eq "^(Address|DNS|MTU)[[:space:]]*="; then
+      echo "wgquick-kept" >&2; exit 1
+    fi
+    echo "awg-ok"
+  ' bash "$ROOT/nns-app-darwin.sh" "$T/awg-detect")
+  grep -Fq 'awg-ok' <<<"$awg_check" || {
+    echo "awg checks failed: $awg_check" >&2; exit 1
+  }
+  # app_paths must preserve the stored amneziawg type (it used to reset
+  # everything that was not openvpn/anyconnect to wireguard).
+  rm -rf "$T/awg-paths"; mkdir -p "$T/awg-paths/apps/testapp"
+  paths_check=$(bash -c '
+    set -e
+    cli_script=$1
+    cli_state=$2
+    set --
+    source "$cli_script" >/dev/null
+    APP_BASE="$cli_state/apps"
+    USER_RUNTIME="$cli_state/run"
+    mkdir -p "$USER_RUNTIME"
+    printf "amneziawg\n" >"$APP_BASE/testapp/type"
+    printf "[Interface]\nPrivateKey=x=\nJc=3\n" >"$APP_BASE/testapp/profile.conf"
+    app_paths testapp
+    [ "$APP_TYPE" = amneziawg ] || { echo "type-reset:$APP_TYPE" >&2; exit 1; }
+    [ "$CONF" = "$APP_BASE/testapp/profile.conf" ] || { echo "conf-wrong:$CONF" >&2; exit 1; }
+    echo "paths-ok"
+  ' bash "$ROOT/nns-app-darwin.sh" "$T/awg-paths")
+  grep -Fq 'paths-ok' <<<"$paths_check" || {
+    echo "app_paths awg checks failed: $paths_check" >&2; exit 1
   }
   for forbidden in 'networksetup' 'scutil' 'pfctl' 'route -n add -inet default'; do
     if grep -Fq "$forbidden" "$HOOK"; then

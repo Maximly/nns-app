@@ -10,7 +10,7 @@ is available: a managed kernel `utun`, interface-scoped route and an opt-in C
 socket interposer. The macOS backend is **not a network namespace or a security
 sandbox**.
 
-**Current release:** 2.2.64 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
+**Current release:** 2.3.82 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
 
 ## Contents
 
@@ -52,7 +52,7 @@ The macOS backend is a separate implementation, not a fork of Linux modules.
 | Host network impact | Host default route unchanged; namespace/veth/firewall infrastructure | Default route and DNS unchanged; **creates system-visible `utun` + interface-scoped route** |
 | VPN clients: WireGuard | Supported | Supported (`wireguard-go`, `wg`, `wg-quick strip`) |
 | VPN clients: OpenVPN | Supported | Experimental client (`openvpn --route-noexec`; inline certs only) |
-| VPN clients: AmneziaWG | Supported | Not implemented |
+| VPN clients: AmneziaWG | Supported | Supported via `nns-app --install amnezia` (builds `awg` + `amneziawg-go` from pinned sources on the Mac) |
 | VPN clients: AnyConnect / OpenConnect | Supported (`openconnect`, generic backend: `anyconnect`, `nc`, `pulse`, `gp`, `fortinet`, `f5`, `array`) | Supported (`openconnect` + managed `utun`; cookie or inline credentials) |
 | Interactive gateway login (`oc-login`) | `nns-app oc-login <app>` stores a session cookie for unattended restarts | Supported |
 | Separate namespace / routing domain | True Linux `ip netns` | **No**: shared macOS kernel network stack |
@@ -245,7 +245,7 @@ are missing:
 ```bash
 nns-app --install wireguard    # wg and wg-quick
 nns-app --install openconnect  # AnyConnect and related protocols
-nns-app --install amnezia      # AmneziaWG userspace build (Ubuntu only)
+nns-app --install amnezia      # AmneziaWG userspace build (Linux: Ubuntu; macOS: builds awg + amneziawg-go from the pinned sources with clang/Go)
 ```
 
 The AmneziaWG installer explicitly builds `awg`, `awg-quick`, and
