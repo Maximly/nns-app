@@ -300,6 +300,11 @@ PartOf=nns-openvpn@%i.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/nns_app.sh _wait-online %i 60
+# systemd propagates a PartOf/BindsTo stop to dependent gateways but never
+# restarts them when the upstream unit comes back. Hook the online unit's
+# own start transaction so EVERY recovery path (systemd auto-restart,
+# watchdog, manual restart) brings the gateways back with the app.
+ExecStartPost=/usr/local/sbin/nns_app.sh _restart-gateways %i
 TimeoutStartSec=120s
 
 [Install]

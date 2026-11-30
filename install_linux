@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.2.61 token when assembling install_linux. An unsubstituted value
+# 2.2.63 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.2.61"
+_nns_version="2.2.63"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -1223,6 +1223,11 @@ PartOf=nns-openvpn@%i.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/nns_app.sh _wait-online %i 60
+# systemd propagates a PartOf/BindsTo stop to dependent gateways but never
+# restarts them when the upstream unit comes back. Hook the online unit's
+# own start transaction so EVERY recovery path (systemd auto-restart,
+# watchdog, manual restart) brings the gateways back with the app.
+ExecStartPost=/usr/local/sbin/nns_app.sh _restart-gateways %i
 TimeoutStartSec=120s
 
 [Install]
@@ -8831,6 +8836,21 @@ restart_gateways_via_app() {
             log "Restarted gateway '$gateway' after its upstream app '$app' recovered."
         else
             warn "Could not restart gateway '$gateway' after its upstream app '$app' recovered."
+        fi
+    done < <(gateways_using_app "$app")
+}
+
+# Non-blocking variant for ExecStartPost of nns-online@: the online unit's
+# start transaction is still in flight there, so waiting for a dependent
+# gateway job (Requires=nns-online@) would deadlock on the transaction.
+restart_gateways_via_app_no_block() {
+    local app=$1 gateway
+    while IFS= read -r gateway; do
+        [[ -n "$gateway" ]] || continue
+        if systemctl restart --no-block "nns-gateway@${gateway}.service" >/dev/null 2>&1; then
+            log "Queued restart of gateway '$gateway' after its upstream app '$app' came back."
+        else
+            warn "Could not queue restart of gateway '$gateway' after its upstream app '$app' recovered."
         fi
     done < <(gateways_using_app "$app")
 }
@@ -18385,6 +18405,16 @@ main() {
             activate_namespace_split_dns "$2" ||
                 die "NNS split DNS activation failed for '$2'."
             mtu_auto_repair "$2"
+            exit
+            ;;
+        _restart-gateways)
+            require_root
+            [[ $# -eq 3 ]] || die "_restart-gateways requires app_name."
+            # ExecStartPost of nns-online@ runs inside the online unit's
+            # start transaction; a blocking restart of a dependent gateway
+            # (Requires=nns-online@) would deadlock on that transaction.
+            # Enqueue without waiting: the job runs once the unit is active.
+            restart_gateways_via_app_no_block "$2"
             exit
             ;;
         _remote-auto-authorize)

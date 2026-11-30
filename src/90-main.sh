@@ -456,6 +456,16 @@ main() {
             mtu_auto_repair "$2"
             exit
             ;;
+        _restart-gateways)
+            require_root
+            [[ $# -eq 3 ]] || die "_restart-gateways requires app_name."
+            # ExecStartPost of nns-online@ runs inside the online unit's
+            # start transaction; a blocking restart of a dependent gateway
+            # (Requires=nns-online@) would deadlock on that transaction.
+            # Enqueue without waiting: the job runs once the unit is active.
+            restart_gateways_via_app_no_block "$2"
+            exit
+            ;;
         _remote-auto-authorize)
             require_root
             [[ $# -eq 2 ]] || die "_remote-auto-authorize requires a remote account name."

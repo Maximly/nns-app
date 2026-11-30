@@ -181,4 +181,28 @@ grep -Fq 'gateway-explicit:relay-gateway' "$TEST_TMP/ra.log" &&
 grep -Fq 'namespace-start:upstream-vpn' "$TEST_TMP/ra.log" ||
     fail 'active app was not restarted'
 
+# systemd-initiated restarts of the upstream chain (PartOf stop cascade)
+# must bring dependent gateways back via the online unit's ExecStartPost
+# hook; the hook itself must enqueue without blocking the unit transaction.
+grep -Fq 'ExecStartPost=/usr/local/sbin/nns_app.sh _restart-gateways' "$ROOT/src/20-install.sh" ||
+    fail 'nns-online@ unit lacks the gateway recovery hook'
+grep -Fq '_restart-gateways' "$ROOT/src/90-main.sh" ||
+    fail 'the gateway recovery hook is not dispatched'
+grep -Fq 'restart_gateways_via_app_no_block' "$ROOT/src/60-gateway.sh" ||
+    fail 'the no-block gateway recovery helper is missing'
+(
+    SYSTEMCTL_LOG="$TEST_TMP/nb.log"
+    log() { :; }
+    warn() { :; }
+    systemctl() {
+        local IFS=' '
+        printf '%s\n' "$*" >>"$SYSTEMCTL_LOG"
+        return 0
+    }
+    gateways_using_app() { printf 'relay-gateway\n'; }
+    restart_gateways_via_app_no_block upstream-vpn
+)
+grep -Fxq 'restart --no-block nns-gateway@relay-gateway.service' "$TEST_TMP/nb.log" ||
+    fail "gateway recovery was not enqueued without blocking: $(cat "$TEST_TMP/nb.log")"
+
 printf 'Unified app lifecycle, gateway execution and export tests passed.\n'

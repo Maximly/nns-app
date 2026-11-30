@@ -2149,6 +2149,21 @@ restart_gateways_via_app() {
     done < <(gateways_using_app "$app")
 }
 
+# Non-blocking variant for ExecStartPost of nns-online@: the online unit's
+# start transaction is still in flight there, so waiting for a dependent
+# gateway job (Requires=nns-online@) would deadlock on the transaction.
+restart_gateways_via_app_no_block() {
+    local app=$1 gateway
+    while IFS= read -r gateway; do
+        [[ -n "$gateway" ]] || continue
+        if systemctl restart --no-block "nns-gateway@${gateway}.service" >/dev/null 2>&1; then
+            log "Queued restart of gateway '$gateway' after its upstream app '$app' came back."
+        else
+            warn "Could not queue restart of gateway '$gateway' after its upstream app '$app' recovered."
+        fi
+    done < <(gateways_using_app "$app")
+}
+
 gateway_ca_snapshot() {
     local pki=$1 backup=$2 optional owner
 
