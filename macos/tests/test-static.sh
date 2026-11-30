@@ -744,6 +744,17 @@ if [ "$(uname -s)" = Darwin ]; then
     [ -z "$out" ] || { echo "orphan-survivor:$out" >&2; exit 1; }
     grep -Fxq 4242 "$cli_state/kills" || { echo "orphan-holder-not-killed" >&2; exit 1; }
     [ ! -e "$cli_state/utun8-alive" ] || { echo "orphan-not-freed" >&2; exit 1; }
+    # The wg family carries no per-app mark: an orphan must be killed by
+    # backend binary name.
+    APP_TYPE=amneziawg
+    : >"$cli_state/utun8-alive"
+    : >"$cli_state/kills"
+    pgrep() { printf "4243\n"; }
+    kill() { printf "%s\n" "$1" >>"$cli_state/kills"; rm -f "$cli_state/utun8-alive"; return 0; }
+    out=$(resolve_conflicting_address 10.7.7.7 utun9)
+    [ -z "$out" ] || { echo "wg-orphan-survivor:$out" >&2; exit 1; }
+    grep -Fxq 4243 "$cli_state/kills" || { echo "wg-orphan-not-killed" >&2; exit 1; }
+    [ ! -e "$cli_state/utun8-alive" ] || { echo "wg-orphan-not-freed" >&2; exit 1; }
     echo "conflict-resolver-ok"
   ' bash "$ROOT/nns-app-darwin.sh" "$T/engine-conflict")
   grep -Fq 'conflict-resolver-ok' <<<"$conflict_check" || {

@@ -272,6 +272,27 @@ resolve_conflicting_address() {
       utun[0-9]*)
         warn "Destroying orphaned tunnel '$iface' carrying $ip."
         ifconfig "$iface" destroy 2>/dev/null || true
+        if iface_for_address "$ip" "$exclude" | grep -Fqx "$iface"; then
+          # The holder still runs. Engines carrying the per-app mark are
+          # killed by it; the wg family has no mark, so fall back to the
+          # backend binary name (safe: utuns claimed by another managed app
+          # were already refused above).
+          local orphan_pid engine_pat
+          engine_pat=''
+          case "${APP_TYPE:-}" in
+            amneziawg) engine_pat='amneziawg-go' ;;
+            wireguard) engine_pat='wireguard-go' ;;
+          esac
+          if [ -n "$engine_pat" ]; then
+            while read -r orphan_pid; do
+              [ -n "$orphan_pid" ] || continue
+              warn "Killing orphaned $engine_pat pid $orphan_pid holding '$iface'."
+              kill "$orphan_pid" 2>/dev/null || true
+              sleep 1
+              iface_for_address "$ip" "$exclude" | grep -Fqx "$iface" || break
+            done < <(pgrep -f "$engine_pat" 2>/dev/null || true)
+          fi
+        fi
         if [ -n "${APP:-}" ] && iface_for_address "$ip" "$exclude" | grep -Fqx "$iface"; then
           # Busy: the engine that created it still holds the interface and
           # macOS refuses to destroy a utun in use. Kill processes launched
@@ -767,8 +788,10 @@ start_wireguard() {
   if grep -Eqi '^[[:space:]]*(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)[[:space:]]*=' "$CONF"; then
     fail 'This profile uses AmneziaWG obfuscation keys (Jc/Jmin/Jmax/S1/S2/H1-H4); the macOS backend runs stock WireGuard and cannot use them. If the server also accepts standard WireGuard clients, remove those lines and re-add the profile. Otherwise run this profile on a Linux nns-app engine.'
   fi
-  if ifconfig -a | awk -v ip="$VPN_IP" '$1=="inet" && $2==ip {found=1} END {exit !found}'; then
-    fail "VPN address $VPN_IP is already assigned on this Mac; refusing to interfere with an existing tunnel."
+  local conflict
+  if ! conflict=$(resolve_conflicting_address "$VPN_IP" ""); then
+    [ -n "$conflict" ] || conflict=$(iface_for_address "$VPN_IP" "" | head -n 1)
+    fail "VPN address $VPN_IP is already assigned on another interface (${conflict:-unknown}); an orphaned VPN engine may hold it — stop the owning app or reboot."
   fi
   local other
   for other in "$USER_RUNTIME"/*; do
@@ -827,8 +850,10 @@ start_amneziawg() {
     fail 'Missing AmneziaWG tools; install them with: nns-app --install amnezia'
   reject_hooks
   profile_ip
-  if ifconfig -a | awk -v ip="$VPN_IP" '$1=="inet" && $2==ip {found=1} END {exit !found}'; then
-    fail "VPN address $VPN_IP is already assigned on this Mac; refusing to interfere with an existing tunnel."
+  local conflict
+  if ! conflict=$(resolve_conflicting_address "$VPN_IP" ""); then
+    [ -n "$conflict" ] || conflict=$(iface_for_address "$VPN_IP" "" | head -n 1)
+    fail "VPN address $VPN_IP is already assigned on another interface (${conflict:-unknown}); an orphaned VPN engine may hold it — stop the owning app or reboot."
   fi
   local other
   for other in "$USER_RUNTIME"/*; do
