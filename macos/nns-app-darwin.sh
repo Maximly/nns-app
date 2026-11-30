@@ -1716,6 +1716,24 @@ restart_all() {
     start_app
   done
 }
+# AllowedIPs networks of a wireguard-family profile, space-joined. The
+# launcher and interposer use them to decide per-destination whether a host
+# belongs to the tunnel or to the local stack (LAN/VM peers go direct).
+tunnel_nets_for_app() {
+  case "$APP_TYPE" in
+    wireguard|amneziawg)
+      awk -F= '
+        /^[[:space:]]*AllowedIPs[[:space:]]*=/ {
+          gsub(/[[:space:],]+/, " ", $2)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+          printf "%s ", $2
+        }
+      ' "$CONF"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
 run_app() {
   [ "$(id -u)" -ne 0 ] || fail 'Run apps without sudo: nns-app run <app> command.'
   ensure_engine_running
@@ -1725,11 +1743,12 @@ run_app() {
   [ "$#" -gt 0 ] || fail 'Usage: nns-app run app [--] command [args...]'
   [ "$1" != -- ] || shift
   [ "$#" -gt 0 ] || fail 'Missing command.'
-  local dns domains
+  local dns domains tunnel_nets
   dns=$(selected_dns)
   domains=$(selected_dns_domains)
   if [ -n "$dns" ]; then valid_ipv4 "$dns" || fail 'Configured DNS server is invalid.'; fi
-  export NNS_DNS_IPV4="$dns" NNS_DNS_DOMAINS="$domains"
+  tunnel_nets=$(tunnel_nets_for_app)
+  export NNS_DNS_IPV4="$dns" NNS_DNS_DOMAINS="$domains" NNS_TUNNEL_NETS="$tunnel_nets"
   exec "$LIBEXEC/nns-run" --vpn-ip "$VPN_IP" --vpn-if "$UTUN" --lib "$LIBEXEC/libnnsbind.dylib" -- "$@"
 }
 # Prefer Homebrew curl because Apple's /usr/bin/curl is SIP-protected.
@@ -1756,11 +1775,12 @@ run_app_output() {
   check_iface || fail "Managed interface $UTUN is absent."
   ensure_binaries
   [ "$#" -gt 0 ] || fail 'Missing command.'
-  local dns domains
+  local dns domains tunnel_nets
   dns=$(selected_dns)
   domains=$(selected_dns_domains)
   if [ -n "$dns" ]; then valid_ipv4 "$dns" || fail 'Configured DNS server is invalid.'; fi
-  NNS_DNS_IPV4="$dns" NNS_DNS_DOMAINS="$domains" "$LIBEXEC/nns-run" --vpn-ip "$VPN_IP" --vpn-if "$UTUN" \
+  tunnel_nets=$(tunnel_nets_for_app)
+  NNS_DNS_IPV4="$dns" NNS_DNS_DOMAINS="$domains" NNS_TUNNEL_NETS="$tunnel_nets" "$LIBEXEC/nns-run" --vpn-ip "$VPN_IP" --vpn-if "$UTUN" \
     --lib "$LIBEXEC/libnnsbind.dylib" -- "$@"
 }
 

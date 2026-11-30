@@ -673,6 +673,7 @@ static bool nns_host_from_operand(
 
 typedef int (*nns_dns_resolve_fn)(const char *, struct in_addr *);
 typedef int (*nns_dns_local_fn)(const char *);
+typedef int (*nns_dns_hosts_ip_fn)(const char *, struct in_addr *);
 
 
 /**
@@ -814,6 +815,226 @@ static char* nns_resolve_operand_text(
     return out;
 }
 
+
+/**
+ * nns_ip_in_tunnel() - split-tunnel membership for a host-order IPv4
+ *
+ * Mirrors the dylib's NNS_TUNNEL_NETS policy: empty/unset means "everything
+ * is tunnel". Used by the launcher to keep local (non-VPN) destinations off
+ * the tunnel bind options.
+ */
+static int nns_ip_in_tunnel(uint32_t host_order)
+{
+    const char* nets = getenv("NNS_TUNNEL_NETS");
+    char buf[512];
+    char* save = NULL;
+
+    if (!nets || !*nets)
+        return 1;
+    snprintf(buf, sizeof(buf), "%s", nets);
+    for (char* tok = strtok_r(buf, " ,\t", &save); tok;
+         tok = strtok_r(NULL, " ,\t", &save)) {
+        char addr_s[64];
+        int prefix = 32;
+        const char* slash = strchr(tok, '/');
+        if (slash) {
+            size_t alen = (size_t)(slash - tok);
+            if (alen == 0 || alen >= sizeof(addr_s))
+                continue;
+            memcpy(addr_s, tok, alen);
+            addr_s[alen] = '\0';
+            prefix = atoi(slash + 1);
+        } else {
+            snprintf(addr_s, sizeof(addr_s), "%s", tok);
+        }
+        if (prefix < 0 || prefix > 32)
+            continue;
+        struct in_addr a;
+        if (inet_pton(AF_INET, addr_s, &a) != 1)
+            continue;
+        uint32_t mask = prefix ? ~((1u << (32 - prefix)) - 1u) : 0u;
+        if ((ntohl(a.s_addr) & mask) == (host_order & mask))
+            return 1;
+    }
+    return 0;
+}
+
+enum {
+    NNS_HOST_CLASS_UNKNOWN = 0,
+    NNS_HOST_CLASS_TUNNEL = 1,
+    NNS_HOST_CLASS_LOCAL_OUT = 2
+};
+
+/**
+ * nns_classify_host() - per-value tunnel decision for one host token
+ *
+ * Numeric addresses and /etc/hosts names are decided immediately against
+ * NNS_TUNNEL_NETS; anything else (corporate names needing the VPN resolver)
+ * stays UNKNOWN and keeps the tunnel bind.
+ */
+static int nns_classify_host(const char* host, nns_dns_local_fn local_host,
+                             nns_dns_hosts_ip_fn hosts_ip, struct in_addr* out)
+{
+    struct in_addr a;
+
+    if (inet_pton(AF_INET, host, &a) == 1) {
+        if (out)
+            *out = a;
+        return nns_ip_in_tunnel(ntohl(a.s_addr))
+            ? NNS_HOST_CLASS_TUNNEL : NNS_HOST_CLASS_LOCAL_OUT;
+    }
+    if (strcmp(host, "localhost") == 0 || strcmp(host, "localhost.") == 0)
+        return NNS_HOST_CLASS_LOCAL_OUT;
+    if (local_host && local_host(host) && hosts_ip &&
+        hosts_ip(host, &a) == 0) {
+        if (out)
+            *out = a;
+        return nns_ip_in_tunnel(ntohl(a.s_addr))
+            ? NNS_HOST_CLASS_TUNNEL : NNS_HOST_CLASS_LOCAL_OUT;
+    }
+    return NNS_HOST_CLASS_UNKNOWN;
+}
+
+/**
+ * nns_scp_host_token() - extract the host token of a scp-style operand
+ *
+ * "user@host:/path" -> "host"; returns false when @arg is not an operand
+ * (option, local path, or no colon before the first slash).
+ */
+static int nns_scp_host_token(const char* arg, char* host, size_t host_size)
+{
+    const char* slash;
+    const char* colon;
+    size_t hlen;
+
+    if (!arg || arg[0] == '-')
+        return 0;
+    slash = strchr(arg, '/');
+    colon = slash ? memchr(arg, ':', (size_t)(slash - arg))
+                  : strrchr(arg, ':');
+    if (!colon || colon == arg)
+        return 0;
+    hlen = (size_t)(colon - arg);
+    if (hlen >= host_size)
+        return 0;
+    memcpy(host, arg, hlen);
+    host[hlen] = '\0';
+    const char* at = strrchr(host, '@');
+    if (at)
+        memmove(host, at + 1, strlen(at + 1) + 1);
+    return *host ? 1 : 0;
+}
+
+/**
+ * nns_scp_split_config() - per-hop ssh config for mixed tunnel/local scp
+ *
+ * When any scp/sftp operand resolves to a destination OUTSIDE the tunnel
+ * networks, a global BindAddress would blackhole that hop. Write a temporary
+ * ssh config (the user's own config Included first) that binds only the
+ * in-tunnel hops; the direct hops keep the host default source. Returns a
+ * malloc'd path, or NULL when every known hop is in-tunnel.
+ */
+static char* nns_scp_split_config(const char* const* args, int count,
+                                  nns_dns_local_fn local_host,
+                                  nns_dns_hosts_ip_fn hosts_ip,
+                                  const char* tunnel_ip,
+                                  int* all_local_out)
+{
+    int has_out = 0;
+    int has_tunnel = 0;
+    char host[NNS_RUN_HOST_BUF];
+    int i;
+
+    if (all_local_out)
+        *all_local_out = 0;
+
+    for (i = 0; i < count; i++) {
+        struct in_addr a;
+        if (!nns_scp_host_token(args[i], host, sizeof(host)))
+            continue;
+        switch (nns_classify_host(host, local_host, hosts_ip, &a)) {
+            case NNS_HOST_CLASS_LOCAL_OUT:
+                has_out = 1;
+                break;
+            case NNS_HOST_CLASS_TUNNEL:
+            case NNS_HOST_CLASS_UNKNOWN:
+                has_tunnel = 1;
+                break;
+        }
+    }
+    if (!has_out)
+        return NULL;
+    /* Every hop is local: no tunnel bind at all (the plain local scp). */
+    if (!has_tunnel) {
+        if (all_local_out)
+            *all_local_out = 1;
+        return NULL;
+    }
+
+    const char* tmpdir = getenv("TMPDIR");
+    char tmpl[1024];
+    snprintf(tmpl, sizeof(tmpl), "%s/nns-scp-XXXXXX",
+             tmpdir && *tmpdir ? tmpdir : "/tmp");
+    int fd = mkstemp(tmpl);
+    if (fd < 0)
+        return NULL;
+    FILE* f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        return NULL;
+    }
+
+    const char* home = getenv("HOME");
+    if (home && *home) {
+        char inc[1024];
+        snprintf(inc, sizeof(inc), "%s/.ssh/config", home);
+        if (access(inc, R_OK) == 0)
+            fprintf(f, "Include %s\n", inc);
+    }
+
+    for (i = 0; i < count; i++) {
+        struct in_addr a;
+        if (!nns_scp_host_token(args[i], host, sizeof(host)))
+            continue;
+        int cls = nns_classify_host(host, local_host, hosts_ip, &a);
+        if (cls == NNS_HOST_CLASS_UNKNOWN)
+            continue;
+        fprintf(f, "Host %s\n", host);
+        if (cls == NNS_HOST_CLASS_TUNNEL)
+            fprintf(f, "    BindAddress %s\n", tunnel_ip);
+        else
+            fprintf(f, "    # local destination: host default source\n");
+    }
+    fclose(f);
+    return strdup(tmpl);
+}
+
+/**
+ * nns_single_dest_local_out() - whether the scanned destination is known to
+ * live outside the tunnel networks (local VM/LAN peer).
+ */
+static int nns_single_dest_local_out(const struct nns_bind_app* app,
+                                     const char* const* args, int count,
+                                     nns_dns_local_fn local_host,
+                                     nns_dns_hosts_ip_fn hosts_ip)
+{
+    int dest_index = -1;
+    const char* dest = nns_scan_dest(args, count, app, &dest_index);
+    char host[NNS_RUN_HOST_BUF];
+    struct in_addr a;
+
+    if (!dest)
+        return 0;
+    if (!nns_host_from_operand(dest, app->host_form, host, sizeof(host)))
+        return 0;
+    if (app->host_form == NNS_BIND_HOST_PLAIN) {
+        const char* at = strrchr(host, '@');
+        if (at && at[1])
+            memmove(host, at + 1, strlen(at + 1) + 1);
+    }
+    return nns_classify_host(host, local_host, hosts_ip, &a) ==
+        NNS_HOST_CLASS_LOCAL_OUT;
+}
 
 /**
  * nns_operand_is_local() - locality check for one operand under a host form
@@ -1052,6 +1273,16 @@ static int nns_bind_fill_extra(
 }
 
 
+static const struct nns_bind_app* nns_find_app(const char* name)
+{
+    int i;
+    for (i = 0; i < ARRAY_SIZE(nns_bind_apps); i++) {
+        if (strcmp(name, nns_bind_apps[i].name) == 0)
+            return &nns_bind_apps[i];
+    }
+    return NULL;
+}
+
 /**
  * nns_add_bind_args() - choose a native bind option from nns_bind_apps[]
  *
@@ -1175,6 +1406,9 @@ int main(int argc, char** argv)
     nns_dns_local_fn local_host = lib_handle
         ? (nns_dns_local_fn)dlsym(lib_handle, "nns_dns_host_is_local")
         : NULL;
+    nns_dns_hosts_ip_fn hosts_ip = lib_handle
+        ? (nns_dns_hosts_ip_fn)dlsym(lib_handle, "nns_dns_hosts_ip")
+        : NULL;
 
     const char* existing_debug = getenv("NNS_BIND_DEBUG");
     if (setenv("NNS_BIND_IPV4", ip, 1) < 0 ||
@@ -1192,10 +1426,42 @@ int main(int argc, char** argv)
     int insert_after = NNS_RUN_INSERT_BEFORE_ALL;
     int user_count = argc - cmd - 1;
     const struct nns_bind_app* app = NULL;
-    int extra_count = nns_add_bind_args(
-        argv[cmd], iface, ip,
-        (const char* const*)(argv + cmd + 1), user_count,
-        extra, bind_storage, sizeof(bind_storage), &insert_after, &app);
+
+    /* Per-value tunnel decision: when a destination is known to live
+     * outside the tunnel networks (local VM/LAN peer), it must keep the
+     * host stack. scp/sftp with mixed hops get a per-host ssh config;
+     * single-destination tools simply skip their bind options. */
+    const struct nns_bind_app* look_app = nns_find_app(nns_basename(argv[cmd]));
+    int local_out = 0;
+    int scp_all_local = 0;
+    char* split_config = NULL;
+    if (look_app && local_host) {
+        if (look_app->host_form == NNS_BIND_HOST_SCP && look_app->ssh_o_bind) {
+            split_config = nns_scp_split_config(
+                (const char* const*)(argv + cmd + 1), user_count,
+                local_host, hosts_ip, ip, &scp_all_local);
+            local_out = scp_all_local;
+        } else {
+            local_out = nns_single_dest_local_out(
+                look_app, (const char* const*)(argv + cmd + 1), user_count,
+                local_host, hosts_ip);
+        }
+    }
+
+    int extra_count;
+    if (split_config) {
+        extra[0] = "-F";
+        extra[1] = split_config;
+        extra_count = 2;
+        app = look_app;
+    } else {
+        extra_count = nns_add_bind_args(
+            argv[cmd], iface, ip,
+            (const char* const*)(argv + cmd + 1), user_count,
+            extra, bind_storage, sizeof(bind_storage), &insert_after, &app);
+        if (extra_count > 0 && local_out)
+            extra_count = 0;
+    }
 
     if (extra_count < 0)
         return NNS_RUN_EXIT_USAGE;

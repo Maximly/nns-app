@@ -218,6 +218,51 @@ __attribute__((constructor)) static void nns_init(void)
 
 
 /**
+ * nns_addr_in_tunnel_nets() - split-tunnel membership for a host-order IPv4
+ *
+ * NNS_TUNNEL_NETS (space/comma-separated CIDRs from the profile AllowedIPs)
+ * defines the tunnel scope. Empty/unset means "everything is tunnel"
+ * (current full-tunnel behavior). Destinations outside the scope belong to
+ * the host stack: local VMs, LAN peers and other non-VPN networks must be
+ * reachable directly instead of blackholing in the tunnel.
+ */
+static int nns_addr_in_tunnel_nets(uint32_t host_order)
+{
+    const char* nets = getenv("NNS_TUNNEL_NETS");
+    char buf[512];
+    char* save = NULL;
+
+    if (!nets || !*nets)
+        return 1;
+    snprintf(buf, sizeof(buf), "%s", nets);
+    for (char* tok = strtok_r(buf, " ,\t", &save); tok;
+         tok = strtok_r(NULL, " ,\t", &save)) {
+        char addr_s[64];
+        int prefix = 32;
+        const char* slash = strchr(tok, '/');
+        if (slash) {
+            size_t alen = (size_t)(slash - tok);
+            if (alen == 0 || alen >= sizeof(addr_s))
+                continue;
+            memcpy(addr_s, tok, alen);
+            addr_s[alen] = '\0';
+            prefix = atoi(slash + 1);
+        } else {
+            snprintf(addr_s, sizeof(addr_s), "%s", tok);
+        }
+        if (prefix < 0 || prefix > 32)
+            continue;
+        struct in_addr a;
+        if (inet_pton(AF_INET, addr_s, &a) != 1)
+            continue;
+        uint32_t mask = prefix ? ~((1u << (32 - prefix)) - 1u) : 0u;
+        if ((ntohl(a.s_addr) & mask) == (host_order & mask))
+            return 1;
+    }
+    return 0;
+}
+
+/*
  * nns_connect() - interpose connect(2); bind IPv4 TCP to the VPN source
  *  @fd: socket file descriptor
  *  @address: peer address
@@ -254,6 +299,13 @@ static int nns_connect(int fd, const struct sockaddr *address, socklen_t address
     /* localhost, 0/8, multicast, and link-local stay on the host stack */
     if (nns_ipv4_is_host_local(d))
         return connect(fd, address, address_len);
+
+    /* Split-tunnel scope: destinations outside the profile networks stay
+     * on the host stack (local VMs, LAN) instead of blackholing. */
+    if (!nns_addr_in_tunnel_nets(d)) {
+        nns_log("direct-local", "destination outside the tunnel networks");
+        return connect(fd, address, address_len);
+    }
 
     int socket_type = 0;
     socklen_t socket_type_len = sizeof(socket_type);
@@ -730,6 +782,78 @@ static int nns_hosts_entry_match(const char* name)
 int nns_dns_host_is_local(const char* hostname)
 {
     return nns_hosts_entry_match(hostname);
+}
+
+
+/**
+ * nns_dns_hosts_ip() - exported /etc/hosts IPv4 lookup for the launcher
+ *
+ * Returns the first IPv4 address mapped to @hostname in /etc/hosts so the
+ * launcher can decide per-destination whether a host is inside or outside
+ * the tunnel networks (NNS_TUNNEL_NETS) before choosing bind options.
+ *
+ * Return: NNS_OK with @out filled on success, NNS_ERR otherwise
+ */
+int nns_dns_hosts_ip(const char* hostname, struct in_addr* out)
+{
+    size_t nlen;
+
+    if (!hostname || !*hostname || !out)
+        return NNS_ERR;
+    nlen = strlen(hostname);
+    if (nlen > 1 && hostname[nlen - 1] == '.')
+        nlen--;
+
+    FILE* f = fopen("/etc/hosts", "r");
+    if (!f)
+        return NNS_ERR;
+
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '#' || *p == '\0')
+            continue;
+        char* addr_start = p;
+        while (*p && *p != ' ' && *p != '\t')
+            p++;
+        if (*p == '\0' || *p == '\n' || *p == '\r')
+            continue;
+        *p = '\0';
+        p++;
+        struct in_addr a;
+        if (inet_pton(AF_INET, addr_start, &a) != 1)
+            continue;
+        while (*p) {
+            while (*p == ' ' || *p == '\t')
+                p++;
+            if (*p == '#' || *p == '\0')
+                break;
+            char* start = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '#' &&
+                   *p != '\n' && *p != '\r')
+                p++;
+            size_t len = (size_t)(p - start);
+            if (len == 0) {
+                /* A lone line terminator: consume it so the inner loop
+                 * always makes progress. */
+                if (*p)
+                    p++;
+                continue;
+            }
+            if (len == nlen && strncasecmp(start, hostname, nlen) == 0) {
+                *out = a;
+                found = 1;
+                break;
+            }
+        }
+        if (found)
+            break;
+    }
+    fclose(f);
+    return found ? NNS_OK : NNS_ERR;
 }
 
 

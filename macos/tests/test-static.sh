@@ -82,6 +82,18 @@ grep -Fq 'exec sudo "${0}"' "$ROOT/nns-app-darwin.sh" || {
 grep -Fq 'sudo -u "${SUDO_USER:?}" -H brew install go' "$ROOT/nns-app-darwin.sh" || {
   echo 'brew is not delegated to the invoking user' >&2; exit 1
 }
+grep -Fq 'NNS_TUNNEL_NETS' "$ROOT/nns-app-darwin.sh" || {
+  echo 'tunnel nets are not exported to the launcher' >&2; exit 1
+}
+grep -Fq 'nns_addr_in_tunnel_nets' "$ROOT/src/libnnsbind.c" || {
+  echo 'interposer lacks the split-tunnel membership check' >&2; exit 1
+}
+grep -Fq 'nns_dns_hosts_ip' "$ROOT/src/libnnsbind.c" || {
+  echo 'interposer lacks the /etc/hosts IPv4 export' >&2; exit 1
+}
+grep -Fq 'nns_scp_split_config' "$ROOT/src/nns-run.c" || {
+  echo 'launcher lacks the mixed-hop scp config' >&2; exit 1
+}
 grep -Fq 'chmod 644 "$RUNSTATE/ovpn.log"' "$ROOT/nns-app-darwin.sh" || {
   echo 'engine log is not owner-readable' >&2; exit 1
 }
@@ -823,6 +835,26 @@ S
   grep -Fq 'paths-ok' <<<"$paths_check" || {
     echo "app_paths awg checks failed: $paths_check" >&2; exit 1
   }
+  # tunnel_nets_for_app: AllowedIPs become the per-destination split scope.
+  rm -rf "$T/nets"; mkdir -p "$T/nets"
+  nets_check=$(bash -c '
+    set -e
+    cli_script=$1
+    cli_state=$2
+    set --
+    source "$cli_script" >/dev/null
+    APP_TYPE=amneziawg
+    CONF="$cli_state/awg.conf"
+    printf "AllowedIPs = 192.168.101.0/24, 10.30.1.0/24\n" >"$CONF"
+    nets=$(tunnel_nets_for_app)
+    [ "$nets" = "192.168.101.0/24 10.30.1.0/24 " ] || { echo "nets-wrong:[$nets]" >&2; exit 1; }
+    APP_TYPE=openvpn
+    [ -z "$(tunnel_nets_for_app)" ] || { echo "ovpn-leak" >&2; exit 1; }
+    echo "nets-ok"
+  ' bash "$ROOT/nns-app-darwin.sh" "$T/nets")
+  grep -Fq 'nets-ok' <<<"$nets_check" || {
+    echo "tunnel nets checks failed: $nets_check" >&2; exit 1
+  }
   for forbidden in 'networksetup' 'scutil' 'pfctl' 'route -n add -inet default'; do
     if grep -Fq "$forbidden" "$HOOK"; then
       echo "oc-hook contains a host-affecting command: $forbidden" >&2; exit 1
@@ -875,6 +907,21 @@ SH
   check_shim scp $'-o\nBindAddress=10.0.0.2\nfile\nuser@10.0.0.1:/tmp' \
     "$SHIM/scp" file user@10.0.0.1:/tmp
   check_shim scp-local $'file\nlocalhost:/tmp' "$SHIM/scp" file localhost:/tmp
+  # Mixed tunnel/local scp: a per-host config binds only the tunnel hop.
+  mixed_out=$(run_shim "$SHIM/scp" user@10.0.0.1:/tmp localhost:/out 2>/dev/null) || {
+    echo 'mixed scp shim failed' >&2; exit 1
+  }
+  mixed_conf=$(printf '%s\n' "$mixed_out" | awk '$0=="-F"{getline; print; exit}')
+  [ -n "$mixed_conf" ] || { echo "mixed scp produced no split config: $mixed_out" >&2; exit 1; }
+  grep -Fq 'Host 10.0.0.1' "$mixed_conf" || { echo 'mixed config missing tunnel host' >&2; exit 1; }
+  grep -Fq 'BindAddress 10.0.0.2' "$mixed_conf" || { echo 'mixed config missing tunnel bind' >&2; exit 1; }
+  grep -Fq 'Host localhost' "$mixed_conf" || { echo 'mixed config missing local host' >&2; exit 1; }
+  if awk '/Host localhost/{f=1;next}/Host/{f=0}f&&/BindAddress/{exit 1}END{exit 0}' "$mixed_conf"; then
+    :
+  else
+    echo 'local hop got a tunnel bind' >&2; exit 1
+  fi
+  rm -f "$mixed_conf"
   check_shim sftp $'-o\nBindAddress=10.0.0.2\nuser@10.0.0.1' "$SHIM/sftp" user@10.0.0.1
   check_shim curl $'--interface\nutun9\nhttps://example.com' "$SHIM/curl" https://example.com
   check_shim curl-local $'http://127.0.0.1:8080' "$SHIM/curl" http://127.0.0.1:8080
