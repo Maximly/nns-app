@@ -186,6 +186,10 @@ grep -Fq 'namespace-start:upstream-vpn' "$TEST_TMP/ra.log" ||
 # hook; the hook itself must enqueue without blocking the unit transaction.
 grep -Fq 'ExecStartPost=/usr/local/sbin/nns_app.sh _restart-gateways' "$ROOT/src/20-install.sh" ||
     fail 'nns-online@ unit lacks the gateway recovery hook'
+grep -Fq 'Restart=on-failure' "$ROOT/src/20-install.sh" ||
+    fail 'nns-online@ unit does not self-heal after a failed start'
+grep -Fq 'RestartSec=30s' "$ROOT/src/20-install.sh" ||
+    fail 'nns-online@ unit lacks the recovery retry interval'
 grep -Fq '_restart-gateways' "$ROOT/src/90-main.sh" ||
     fail 'the gateway recovery hook is not dispatched'
 grep -Fq 'restart_gateways_via_app_no_block' "$ROOT/src/60-gateway.sh" ||

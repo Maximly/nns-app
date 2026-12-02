@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.3.91 token when assembling install_linux. An unsubstituted value
+# 2.3.93 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.3.91"
+_nns_version="2.3.93"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -1228,6 +1228,13 @@ ExecStart=/usr/local/sbin/nns_app.sh _wait-online %i 60
 # own start transaction so EVERY recovery path (systemd auto-restart,
 # watchdog, manual restart) brings the gateways back with the app.
 ExecStartPost=/usr/local/sbin/nns_app.sh _restart-gateways %i
+# Self-heal: when the data path does not come up within the 60s window
+# (upstream still down), retry until it does. A successful retry re-runs
+# ExecStartPost, so gateways orphaned by a failed recovery come back with
+# the app even when openvpn recovers on its own later.
+Restart=on-failure
+RestartSec=30s
+StartLimitIntervalSec=0
 TimeoutStartSec=120s
 
 [Install]

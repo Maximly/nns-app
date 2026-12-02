@@ -305,6 +305,13 @@ ExecStart=/usr/local/sbin/nns_app.sh _wait-online %i 60
 # own start transaction so EVERY recovery path (systemd auto-restart,
 # watchdog, manual restart) brings the gateways back with the app.
 ExecStartPost=/usr/local/sbin/nns_app.sh _restart-gateways %i
+# Self-heal: when the data path does not come up within the 60s window
+# (upstream still down), retry until it does. A successful retry re-runs
+# ExecStartPost, so gateways orphaned by a failed recovery come back with
+# the app even when openvpn recovers on its own later.
+Restart=on-failure
+RestartSec=30s
+StartLimitIntervalSec=0
 TimeoutStartSec=120s
 
 [Install]
