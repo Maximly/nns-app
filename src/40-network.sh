@@ -396,6 +396,14 @@ activate_namespace_split_dns() {
     [[ -n "$policy" ]] || return 0
     target="/etc/netns/$NS_NAME/resolv.conf"
     [[ -f "$target" ]] || { warn "Missing namespace resolver for '$app'."; return 1; }
+    # Idempotent re-runs (Upholds= / Restart= cycles of the online unit):
+    # when the resolver already points at the running proxy there is nothing
+    # to do, and re-starting the proxy risks racing its activating state or
+    # its start-limit counter.
+    if grep -Fq 'nameserver 127.0.0.53' "$target" 2>/dev/null &&
+       systemctl is-active --quiet "nns-dns@${app}.service"; then
+        return 0
+    fi
     # Start the daemon before pointing subsequent execs at the stub.
     # Unlike the bootstrap resolver, this proxy lives in the app namespace.
     ensure_snap_dns_proxy "$app"

@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.3.95 token when assembling install_linux. An unsubstituted value
+# 2.3.99 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.3.95"
+_nns_version="2.3.99"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -4304,6 +4304,14 @@ activate_namespace_split_dns() {
     [[ -n "$policy" ]] || return 0
     target="/etc/netns/$NS_NAME/resolv.conf"
     [[ -f "$target" ]] || { warn "Missing namespace resolver for '$app'."; return 1; }
+    # Idempotent re-runs (Upholds= / Restart= cycles of the online unit):
+    # when the resolver already points at the running proxy there is nothing
+    # to do, and re-starting the proxy risks racing its activating state or
+    # its start-limit counter.
+    if grep -Fq 'nameserver 127.0.0.53' "$target" 2>/dev/null &&
+       systemctl is-active --quiet "nns-dns@${app}.service"; then
+        return 0
+    fi
     # Start the daemon before pointing subsequent execs at the stub.
     # Unlike the bootstrap resolver, this proxy lives in the app namespace.
     ensure_snap_dns_proxy "$app"
@@ -14775,6 +14783,9 @@ PY_NNS_DNS_PROXY
 ensure_snap_dns_proxy() {
     local app=$1 unit="nns-dns@${app}.service"
 
+    # Clear a stale start-limit from previous proxy crashes so a healthy
+    # re-start is never refused by systemd's rate limiting.
+    systemctl reset-failed "$unit" >/dev/null 2>&1 || true
     if ! systemctl start "$unit"; then
         journalctl -u "$unit" -n 30 -o cat --no-pager >&2 2>/dev/null || true
         die "Could not start the namespace DNS compatibility proxy for Snap application '$app'."
@@ -18466,7 +18477,7 @@ main() {
             ;;
         _restart-gateways)
             require_root
-            [[ $# -eq 3 ]] || die "_restart-gateways requires app_name."
+            [[ $# -eq 2 ]] || die "_restart-gateways requires app_name."
             # ExecStartPost of nns-online@ runs inside the online unit's
             # start transaction; a blocking restart of a dependent gateway
             # (Requires=nns-online@) would deadlock on that transaction.

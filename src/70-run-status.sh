@@ -650,6 +650,9 @@ PY_NNS_DNS_PROXY
 ensure_snap_dns_proxy() {
     local app=$1 unit="nns-dns@${app}.service"
 
+    # Clear a stale start-limit from previous proxy crashes so a healthy
+    # re-start is never refused by systemd's rate limiting.
+    systemctl reset-failed "$unit" >/dev/null 2>&1 || true
     if ! systemctl start "$unit"; then
         journalctl -u "$unit" -n 30 -o cat --no-pager >&2 2>/dev/null || true
         die "Could not start the namespace DNS compatibility proxy for Snap application '$app'."

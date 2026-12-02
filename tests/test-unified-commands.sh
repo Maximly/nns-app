@@ -194,6 +194,15 @@ grep -Fq 'Upholds=nns-online@%i.service' "$ROOT/src/20-install.sh" ||
     fail 'transport unit does not uphold the online unit after restarts'
 grep -Fq 'mtu_auto_repair "$2" || true' "$ROOT/src/90-main.sh" ||
     fail '_wait-online post-steps can still fail the online unit'
+grep -Fq 'nameserver 127.0.0.53' "$ROOT/src/40-network.sh" ||
+    fail 'split-DNS activation is not idempotent on re-runs'
+grep -Fq 'systemctl reset-failed "$unit"' "$ROOT/src/70-run-status.sh" ||
+    fail 'DNS proxy start does not clear a stale start-limit'
+grep -Fq '[[ $# -eq 2 ]] || die "_restart-gateways requires app_name."' "$ROOT/src/90-main.sh" ||
+    fail '_restart-gateways arg count regression'
+if grep -Fq '[[ $# -eq 3 ]] || die "_restart-gateways' "$ROOT/src/90-main.sh"; then
+    fail '_restart-gateways still expects the wrong arg count'
+fi
 grep -Fq '_restart-gateways' "$ROOT/src/90-main.sh" ||
     fail 'the gateway recovery hook is not dispatched'
 grep -Fq 'restart_gateways_via_app_no_block' "$ROOT/src/60-gateway.sh" ||

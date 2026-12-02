@@ -463,7 +463,7 @@ main() {
             ;;
         _restart-gateways)
             require_root
-            [[ $# -eq 3 ]] || die "_restart-gateways requires app_name."
+            [[ $# -eq 2 ]] || die "_restart-gateways requires app_name."
             # ExecStartPost of nns-online@ runs inside the online unit's
             # start transaction; a blocking restart of a dependent gateway
             # (Requires=nns-online@) would deadlock on that transaction.
