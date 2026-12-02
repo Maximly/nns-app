@@ -451,9 +451,14 @@ main() {
             [[ $# -eq 3 ]] || die "_wait-online requires app_name and timeout."
             wait_online "$2" "$3" ||
                 die "NNS app '$2' did not become online within $3 seconds."
+            # The post-steps are optimizations (split DNS, MTU tuning); they
+            # must never fail the online unit, because dependent gateways
+            # need it only for the data-path guarantee above. A failure here
+            # would otherwise produce endless 'dependency' start errors even
+            # while the app itself is healthy.
             activate_namespace_split_dns "$2" ||
-                die "NNS split DNS activation failed for '$2'."
-            mtu_auto_repair "$2"
+                warn "NNS split DNS activation failed for '$2'."
+            mtu_auto_repair "$2" || true
             exit
             ;;
         _restart-gateways)

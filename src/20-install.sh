@@ -275,6 +275,12 @@ Requires=nns-netns@%i.service
 After=nns-netns@%i.service
 BindsTo=nns-netns@%i.service
 PartOf=nns-netns@%i.service
+# Symmetric recovery: while the transport runs, systemd keeps the online
+# unit started. A BindsTo cascade stops nns-online@ CLEANLY (result=success)
+# when the transport restarts, so Restart=on-failure cannot cover it;
+# Upholds= re-starts the online unit after every transport (re)start, which
+# re-runs ExecStartPost and brings the dependent gateways back.
+Upholds=nns-online@%i.service
 
 [Service]
 Type=simple

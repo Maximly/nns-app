@@ -190,6 +190,10 @@ grep -Fq 'Restart=on-failure' "$ROOT/src/20-install.sh" ||
     fail 'nns-online@ unit does not self-heal after a failed start'
 grep -Fq 'RestartSec=30s' "$ROOT/src/20-install.sh" ||
     fail 'nns-online@ unit lacks the recovery retry interval'
+grep -Fq 'Upholds=nns-online@%i.service' "$ROOT/src/20-install.sh" ||
+    fail 'transport unit does not uphold the online unit after restarts'
+grep -Fq 'mtu_auto_repair "$2" || true' "$ROOT/src/90-main.sh" ||
+    fail '_wait-online post-steps can still fail the online unit'
 grep -Fq '_restart-gateways' "$ROOT/src/90-main.sh" ||
     fail 'the gateway recovery hook is not dispatched'
 grep -Fq 'restart_gateways_via_app_no_block' "$ROOT/src/60-gateway.sh" ||
