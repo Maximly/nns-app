@@ -733,7 +733,7 @@ if [ "$(uname -s)" = Darwin ]; then
     # The nested subshell contains the fail() exit so the || true applies
     # to the substitution instead of the captured command.
     msg=$( ( resolve_conflicting_address 10.6.6.6 utun9 ) 2>&1 || true )
-    grep -Fq "stop it first: sudo nns-app stop app1" <<<"$msg" || {
+    grep -Fq "stop it first: nns-app stop app1" <<<"$msg" || {
       echo "no-owner-refusal: $msg" >&2; exit 1
     }
     # A busy orphaned utun cannot be destroyed; the engine holding it (its

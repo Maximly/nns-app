@@ -47,7 +47,7 @@ The macOS backend is a separate implementation, not a fork of Linux modules.
 | Feature / command | Linux (systemd) | macOS (experimental) |
 | --- | --- | --- |
 | `install <app>`, `add <app> profile` | Supported | Supported for **WireGuard `.conf`**, **OpenVPN `.ovpn`** and **AnyConnect `.oc`** |
-| `start`, `stop`, `status`, `list`, `remove` | Supported | Supported; `start/stop/recover` require `sudo` |
+| `start`, `stop`, `status`, `list`, `remove` | Supported (CLI self-elevates via a sudo prompt) | Supported; `start/stop/restart/recover` self-elevate via a sudo prompt |
 | `run <app> command` | General Linux network namespace | **Compatible unsandboxed IPv4 executables only**: DYLD interposition for TCP, plus native bind options for `ping`, `nc`, `ssh`/`scp`/`sftp`, `curl`, `dig` and `traceroute`. In-scope hostnames for `ping`/`nc`/`ssh`/`scp`/`sftp` are resolved via the per-app VPN resolver and substituted numerically, since SIP binaries ignore DYLD injection |
 | Host network impact | Host default route unchanged; namespace/veth/firewall infrastructure | Default route and DNS unchanged; **creates system-visible `utun` + interface-scoped route** |
 | VPN clients: WireGuard | Supported | Supported (`wireguard-go`, `wg`, `wg-quick strip`) |
@@ -112,7 +112,7 @@ nns-app install work-vpn
 nns-app add work-vpn ~/work-wg.conf    # or ~/work.ovpn, or ~/corp.oc
 # If profile DNS is absent, specify the reachable VPN resolver:
 nns-app dns work-vpn 10.3.1.1
-sudo nns-app start work-vpn
+nns-app start work-vpn
 nns-app status work-vpn
 nns-app run work-vpn /opt/homebrew/opt/curl/bin/curl -4 -vk https://gitlab.example.internal/
 # SIP-protected tools receive their native bind option automatically.
@@ -120,7 +120,7 @@ nns-app run work-vpn /opt/homebrew/opt/curl/bin/curl -4 -vk https://gitlab.examp
 nns-app run work-vpn ping -c 3 10.3.1.10
 nns-app run work-vpn nc -vz 10.3.1.10 22
 nns-app run work-vpn ssh user@10.3.1.10
-sudo nns-app stop work-vpn
+nns-app stop work-vpn
 ```
 
 `install` creates a user-owned configuration directory under
@@ -133,7 +133,7 @@ modify host DNS. AnyConnect uses a generated nns-app hook in place of
 `vpnc-script`, so pushed routes stay interface-scoped and pushed DNS becomes
 the per-app resolver hint. Runtime metadata is under
 `/var/run/nns-app-macos/<uid>/`. `stop` removes the scoped route **before**
-closing the tunnel. If interrupted, `sudo nns-app recover <app>` retries
+closing the tunnel. If interrupted, `nns-app recover <app>` retries
 cleanup.
 
 `myip` and `myloc` are available without an app name for the host’s current
@@ -291,7 +291,7 @@ nns-app run work-vpn getent ahostsv4 git.corp.example
 ```
 
 Stop or remove the environment with `nns-app stop work-vpn` or
-`sudo nns-app remove work-vpn`. An app marked *started* with split routes
+`nns-app remove work-vpn`. An app marked *started* with split routes
 ready is not necessarily able to reach its remote peer; check the handshake
 and application service separately.
 
@@ -538,10 +538,10 @@ relay selection and probing occur on the remote host.
 For explicitly registered remote gateway clients:
 
 ```bash
-sudo nns-app remote add remote-one --ssh user@remote.example
-sudo nns-app remote connect remote-one --client laptop --name remote-client
-sudo nns-app remote sync remote-client
-sudo nns-app remote rotate remote-client
+nns-app remote add remote-one --ssh user@remote.example
+nns-app remote connect remote-one --client laptop --name remote-client
+nns-app remote sync remote-client
+nns-app remote rotate remote-client
 nns-app remote status remote-one
 ```
 
@@ -556,7 +556,7 @@ SSH forwarding is distinct from exported public OpenVPN profiles.
 Create a server that routes clients through the host's Internet connection:
 
 ```bash
-sudo nns-app install office-server --server \
+nns-app install office-server --server \
   --listen udp:1194 --public vpn.example.net:1194 \
   --pool 10.253.50.0/24 --dns "1.1.1.1 9.9.9.9"
 
@@ -575,7 +575,7 @@ re-export profiles when public endpoints or transports change.
 A managed OpenVPN gateway can route client traffic through another app's VPN:
 
 ```bash
-sudo nns-app gateway create relay-gateway --via upstream-vpn
+nns-app gateway create relay-gateway --via upstream-vpn
 nns-app start relay-gateway
 nns-app export ovpn relay-gateway --client phone --full-tunnel \
   --output ~/phone.ovpn

@@ -122,7 +122,7 @@ require_admin() {
     fail 'Use sudo from the app owner account.'
 }
 read_runtime() {
-  [ -f "$RUNSTATE/ready" ] || fail "App '$APP' not running (use sudo nns-app start $APP)."
+  [ -f "$RUNSTATE/ready" ] || fail "App '$APP' not running (use: nns-app start $APP)."
   [ "$(cat "$RUNSTATE/owner_uid")" = "$UID_NUM" ] || fail 'Incorrect runtime ownership.'
   UTUN=$(cat "$RUNSTATE/utun")
   VPN_IP=$(cat "$RUNSTATE/vpn_ip")
@@ -133,12 +133,12 @@ read_runtime() {
   # utun is gone — or, worse, its number has been reused by another app's
   # tunnel. Never route traffic by stale state: refuse both cases.
   if ! engine_alive; then
-    fail "The VPN engine for '$APP' exited; its tunnel is gone. Run: sudo nns-app restart $APP"
+    fail "The VPN engine for '$APP' exited; its tunnel is gone. Run: nns-app restart $APP"
   fi
-  check_iface || fail "Managed interface $UTUN is absent; run: sudo nns-app restart $APP"
+  check_iface || fail "Managed interface $UTUN is absent; run: nns-app restart $APP"
   if ! ifconfig "$UTUN" 2>/dev/null |
        awk -v ip="$VPN_IP" '$1=="inet" && $2==ip {found=1} END {exit !found}'; then
-    fail "Managed interface $UTUN no longer carries $VPN_IP (reused by another tunnel?); run: sudo nns-app restart $APP"
+    fail "Managed interface $UTUN no longer carries $VPN_IP (reused by another tunnel?); run: nns-app restart $APP"
   fi
 }
 # The engine process that owns the app's tunnel: the pid recorded at start.
@@ -266,7 +266,7 @@ resolve_conflicting_address() {
       break
     done
     if [ -n "$owner" ]; then
-      fail "VPN address $ip is already assigned to the tunnel of managed app '$owner' ($iface); stop it first: sudo nns-app stop $owner"
+      fail "VPN address $ip is already assigned to the tunnel of managed app '$owner' ($iface); stop it first: nns-app stop $owner"
     fi
     case "$iface" in
       utun[0-9]*)
@@ -339,7 +339,7 @@ ensure_engine_running() {
   while :; do
     if [ ! -f "$RUNSTATE/ready" ] || app_runtime_stale; then
       printf 'Auto-restarting %s (its VPN engine exited; the tunnel is gone)...\n' "$APP" >&2
-      start_via_sudo || fail "Auto-restart of '$APP' failed; run: sudo nns-app restart $APP"
+      start_via_sudo || fail "Auto-restart of '$APP' failed; run: nns-app restart $APP"
       sleep 2
       attempt=$((attempt + 1))
       [ "$attempt" -lt 3 ] || {
@@ -2082,7 +2082,7 @@ myloc_command() {
   if [ -n "$requested" ]; then
     app_paths "$requested"
     require_profile
-    [ -f "$RUNSTATE/ready" ] || fail "App '$APP' not running (use sudo nns-app start $APP)."
+    [ -f "$RUNSTATE/ready" ] || fail "App '$APP' not running (use: nns-app start $APP)."
     context="app:$APP"
     mode=app
   fi
@@ -2096,7 +2096,7 @@ status_app() {
     return 0
   fi
   if app_runtime_stale; then
-    info "$APP: STALE (the VPN engine exited; its tunnel is gone). Run: sudo nns-app restart $APP"
+    info "$APP: STALE (the VPN engine exited; its tunnel is gone). Run: nns-app restart $APP"
     return 0
   fi
   read_runtime
@@ -2106,7 +2106,7 @@ status_app() {
   if check_iface; then
     info '  interface: online'
   else
-    info '  interface: MISSING -- run sudo nns-app recover app'
+    info '  interface: MISSING -- run nns-app recover app'
   fi
   # A split-tunnel AnyConnect session intentionally has no scoped default
   # route; its scoped_lan entries carry the pushed routes instead.
@@ -2289,14 +2289,14 @@ nns-app $VERSION macOS (experimental IPv4 WireGuard/OpenVPN/AnyConnect client)
                                          or AnyConnect/OpenConnect (.oc)
   nns-app dns <name> <IPv4|off>          Override private per-app DNS (no host DNS changes)
   nns-app oc-login <name>                Authenticate AnyConnect and save the session cookie
-  sudo nns-app start <name>              Start tunnel (wireguard-go/amneziawg-go, openvpn or openconnect) + scoped utun
+  nns-app start <name>                  Start tunnel (wireguard-go/amneziawg-go, openvpn or openconnect) + scoped utun
                                           (privileged commands self-elevate via a sudo prompt)
-  sudo nns-app --install amnezia         Build AmneziaWG tools from pinned sources (add-on backend)
-  sudo nns-app restart [<name>]          Stop (if running) and start again; no name restarts all running apps
+  nns-app --install amnezia             Build AmneziaWG tools from pinned sources (add-on backend)
+  nns-app restart [<name>]              Stop (if running) and start again; no name restarts all running apps
   nns-app run <name> [--] command...     Run command; auto-bind SIP tools (ping/nc/ssh/curl/wget/…)
   nns-app status <name> | list [apps]
-  sudo nns-app stop <name>               Stop tunnel and remove scoped route
-  sudo nns-app recover <name>            Cleanup interrupted tunnel start/stop
+  nns-app stop <name>                   Stop tunnel and remove scoped route
+  nns-app recover <name>                Cleanup interrupted tunnel start/stop
   nns-app remove <name>                  Remove stopped app profile
   nns-app git-via <name|->               Set/restore repository SSH transport
   nns-app myip [<name>]                  Probe public IP (host, or app via tunnel)
