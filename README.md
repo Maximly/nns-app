@@ -85,8 +85,14 @@ missing. `openconnect` is an on-demand add-on: `nns-app add` suggests
 
 macOS has no background watchdog (no launchd by design); when a VPN engine
 exits, `status`/`list` report the app as `STALE` and `nns-app run` /
-`git-via` **auto-restart it** before executing (passwordless sudo for
-`nns-app start` is required so run/git can elevate without a TTY). The Linux-built release ZIP contains `install_linux`;
+`git-via` **auto-restart it** before executing — falling back to an
+interactive sudo prompt when run/git have no cached credentials, with all
+status output on stderr so the git SSH channel is never corrupted. Privileged
+commands (`start`, `stop`, `restart`, `recover`, `--install amnezia`)
+self-elevate through a sudo prompt. WireGuard/AmneziaWG apps route by the
+profile `AllowedIPs`: destinations outside those networks (local VMs, LAN
+peers) connect directly while in-scope traffic rides the tunnel, and the
+profile `MTU` is honored on the utun instead of a fixed 1420. The Linux-built release ZIP contains `install_linux`;
 run `./build.sh` on your Mac to produce its platform-specific `install_macos`
 (do not copy a Linux or other-architecture binary in its place).
 
@@ -590,6 +596,11 @@ layer stays tls-crypt-v2, only the client-side directives are simplified.
 Active clients briefly disconnect during upstream switching. The gateway
 attempts to restore the previous configuration if the switch fails. `host`
 selects direct host egress. AmneziaWG servers currently support host exit only.
+
+Dependent gateways recover automatically from upstream restarts: the online
+unit's start transaction re-enqueues them (`ExecStartPost`), the transport
+unit `Upholds=` the online unit across any restart, and a failed online
+probe retries every 30 s until the data path returns.
 
 The public listener remains on the host; the gateway's decrypted client
 traffic uses its configured exit. Consequently, `nns-app run <gateway>
