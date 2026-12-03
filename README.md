@@ -3,7 +3,7 @@
 **Per-application private networking on Linux, with an experimental macOS VPN client backend.**
 
 On Linux, `nns-app` creates isolated network namespaces and connects them through
-OpenVPN, WireGuard, AmneziaWG, other NNS applications, or managed VPN gateways.
+OpenVPN, WireGuard, AmneziaWG, AnyConnect, other NNS applications, or managed VPN gateways.
 Applications retain their user privileges and receive namespace-local routes, DNS
 and a kill switch. On macOS, the **IPv4 WireGuard and OpenVPN client subset**
 is available: a managed kernel `utun`, interface-scoped route and an opt-in C
