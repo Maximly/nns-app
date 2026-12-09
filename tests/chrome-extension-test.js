@@ -860,7 +860,124 @@ async function main() {
     await new Promise((r) => setTimeout(r, 40));
     assert(m.state.connected === true, "ownership restoration not recognized");
     assert(m.state.errorCode === "", "unprotected state not cleared");
+    // Rapid loss+restore: transitions must never be debounced away.
+    m.proxy.levelOfControl = "controlled_by_other_extension";
+    m.listeners.settingsChanged[0]();
+    m.proxy.levelOfControl = "controlled_by_this_extension";
+    m.listeners.settingsChanged[0]();
+    await new Promise((r) => setTimeout(r, 60));
+    assert(m.state.connected === true, "rapid loss+restore not coalesced to connected");
+    assert(m.state.errorCode === "", "stale error after rapid transition");
   });
+
+  // 28. Recovery requests coalesce: a storm of forced kicks results in at
+  // most one running and one pending operation, so Disconnect is never
+  // delayed by an unbounded queue.
+  await scenario("recovery requests coalesce", async (m, ctx) => {
+    let gatePromise = null; let release; let slowHealthCalls = 0; let slow = false;
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) {
+        if (slow) {
+          slowHealthCalls += 1;
+          if (!gatePromise) {
+            gatePromise = new Promise((r) => { release = r; });
+          }
+          await gatePromise;
+          return { ok: true, status: 200, text: async () => "nns-web-ok" };
+        }
+        return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      }
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    slow = true;
+    for (let i = 0; i < 5; i++) {
+      m.listeners.alarm[0]({ name: "nns-web-recover" });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    assert(slowHealthCalls === 1, "expected one in-flight recovery, got " + slowHealthCalls);
+    release();
+    await new Promise((r) => setTimeout(r, 40));
+    assert(slowHealthCalls <= 2, "storm queued more than one pending recovery: " + slowHealthCalls);
+    const resp = await send(m.listeners, "disconnect");
+    assert(resp.ok, "disconnect blocked behind the recovery queue");
+    assert(m.state.connected === false, "disconnect did not complete");
+  });
+
+  // 29. Restart reconciliation stays in the connecting state until the
+  // verification probe completes (no premature ON).
+  await scenario("restart verification stays connecting", async (m, ctx) => {
+    let release;
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) {
+        await new Promise((r) => { release = r; });
+        return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      }
+      throw new TypeError("Failed to fetch");
+    };
+    m.proxy.levelOfControl = "controlled_by_this_extension";
+    m.proxy.value = {
+      mode: "fixed_servers",
+      rules: { singleProxy: { scheme: "https", host: "127.0.0.1", port: 45000 } },
+    };
+    await m.chrome.storage.local.set({
+      profiles: [PROFILE],
+      selectedId: PROFILE.id,
+      connectedId: PROFILE.id,
+      connected: true,
+      connecting: true,
+    });
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert(m.state.connected === true, "connection lost during reconciliation");
+    assert(m.state.connecting === true, "reconciliation reported completed before the probe");
+    release();
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.connecting === false, "reconciliation stuck connecting");
+    assert(m.state.degraded === false, "verification failed");
+  });
+
+  // 30. Cold-start challenge: the handler reads the persisted pending
+  // profile directly before the init task has loaded it into memory.
+  await scenario("cold-start challenge uses persisted pending profile", async (m, ctx) => {
+    ctx.fetch = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    m.proxy.levelOfControl = "controlled_by_this_extension";
+    m.proxy.value = {
+      mode: "fixed_servers",
+      rules: { singleProxy: { scheme: "https", host: "127.0.0.1", port: 45000 } },
+    };
+    await m.chrome.storage.local.set({
+      profiles: [PROFILE],
+      selectedId: PROFILE.id,
+      pendingAuth: PROFILE,
+    });
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    // No settling delay: challenge arrives before the init task runs.
+    const handler = m.listeners.authRequired[m.listeners.authRequired.length - 1];
+    const r = await new Promise((res) =>
+      handler({ isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407, requestId: "cold" }, res));
+    assert(r.authCredentials && r.authCredentials.username === "browser",
+      "cold-start challenge not answered from persisted pending state");
+  });
+
+  console.log("Chrome extension state-machine regression tests passed.");
 
   // 25. Answering an auth challenge proves nothing about egress: a
   // "bridge unreachable" verdict must stay blocked even with recent

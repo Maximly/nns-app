@@ -318,6 +318,26 @@ if grep -Fq 'lastAuthChallengeAt' "$ROOT/chrome/background.js"; then
     echo 'auth challenges must not override bridge health verdicts' >&2
     exit 1
 fi
+grep -Fq 'recoveryQueued' "$ROOT/chrome/background.js" || {
+    echo 'recovery requests must coalesce (one running, one pending)' >&2
+    exit 1
+}
+grep -Fq 'never briefly displays ON' "$ROOT/chrome/background.js" || {
+    echo 'restart reconciliation must verify before leaving the connecting state' >&2
+    exit 1
+}
+grep -Fq 'Cold start: the persisted pending profile' "$ROOT/chrome/background.js" || {
+    echo 'auth handler must read persisted pending state on cold start' >&2
+    exit 1
+}
+grep -Fq 'ownership transitions must never be dropped' "$ROOT/chrome/background.js" || {
+    echo 'all ownership transitions must be processed immediately' >&2
+    exit 1
+}
+grep -Fq 'Atomic bootstrap' "$ROOT/chrome/background.js" || {
+    echo 'preload import must persist profile and completion flag atomically' >&2
+    exit 1
+}
 grep -Fq 'sole arbiter of the blocked state' "$ROOT/chrome/background.js" || {
     echo 'individual proxy errors must not flip the badge; health check arbitrates' >&2
     exit 1

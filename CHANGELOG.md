@@ -96,7 +96,13 @@ Highlights are grouped by major release series. Individual patch and minor relea
   intent-held profile while unprotected also clears the underlying proxy;
   proxy-change events process ownership loss immediately (only owned-proxy
   re-verification is debounced); and removed-profile tombstones are part
-  of the storage defaults. `/healthz` became an
+  of the storage defaults. Recovery requests coalesce into one running
+  and one pending operation (a storm can no longer delay Disconnect),
+  restart reconciliation stays in the connecting state until verification
+  completes, the auth handler reads the persisted pending profile on cold
+  start, every ownership transition is processed immediately, and preload
+  imports the profile and completion flag in a single atomic storage
+  write. `/healthz` became an
   end-to-end probe: the direct form
   requires the bearer token, and it answers 200 only after a marked
   egress TCP connect, TLS handshake, and HTTP exchange against the
