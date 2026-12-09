@@ -29,6 +29,14 @@ Highlights are grouped by major release series. Individual patch and minor relea
   bridge; `revoke` stops the bridge and invalidates the token.
 - Web clients work on OpenVPN and AmneziaWG gateways alike; the browser
   half is platform-independent, so Linux and macOS clients are identical.
+- Added the companion Chrome extension under `chrome/` (Manifest V3): it
+  imports `.nnsweb` bundles, steers the browser at the bridge through
+  `chrome.proxy`, applies the WebRTC leak guard while connected, and fails
+  closed when the bridge is unreachable. The first connect uses Chrome's
+  native proxy login (client name + token, cached afterwards) because MV3
+  extensions cannot supply proxy credentials. `build.sh` packages it as
+  `install_chrome.zip` next to the platform installers, with the release
+  version wired into the packaged manifest (`version`/`version_name`).
 
 ## 2.2 — AnyConnect / OpenConnect backend (2026)
 

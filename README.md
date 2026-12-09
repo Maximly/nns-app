@@ -10,7 +10,7 @@ is available: a managed kernel `utun`, interface-scoped route and an opt-in C
 socket interposer. The macOS backend is **not a network namespace or a security
 sandbox**.
 
-**Current release:** 2.4.105 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
+**Current release:** 2.4.108 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
 
 ## Contents
 
@@ -732,6 +732,15 @@ will reject it until you install a publicly trusted pair (for example Let's
 Encrypt) at `/etc/nns-app/gateways/<gateway>/web/web.crt` + `web.key` and
 restart the bridge. The bundle pins the certificate, so non-browser clients
 can verify it even when self-signed.
+
+The companion Chrome extension lives in [`chrome/`](chrome/) (MV3; load it
+unpacked from `chrome://extensions`). It imports `.nnsweb` bundles and steers
+the browser at the bridge via `chrome.proxy`, with a WebRTC leak guard and
+fail-closed behavior when the bridge is unreachable. Chrome validates the
+bridge certificate against the OS trust store, and MV3 extensions cannot
+inject proxy credentials, so the first connect asks for the client name and
+token in Chrome's native proxy login dialog (cached afterwards) — see
+[chrome/README.md](chrome/README.md) for the exact steps.
 
 ## Operate and troubleshoot
 

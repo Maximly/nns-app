@@ -87,6 +87,74 @@ grep -Fq 'nns-web@' "$INSTALLER" || {
     echo 'web bridge unit template missing from the installer' >&2
     exit 1
 }
+# The companion Chrome extension must stay MV3, proxy-driven, and local-only.
+python3 - "$ROOT/chrome/manifest.json" <<'PY_CHROME_MANIFEST'
+import json
+import sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["manifest_version"] == 3, data
+assert "proxy" in data["permissions"], data
+assert "privacy" in data["permissions"], data
+assert "storage" in data["permissions"], data
+assert "nativeMessaging" not in data["permissions"], data
+assert data["background"]["service_worker"] == "background.js", data
+PY_CHROME_MANIFEST
+grep -Fq 'chrome.proxy.settings.set' "$ROOT/chrome/background.js" || {
+    echo 'extension does not steer the proxy' >&2
+    exit 1
+}
+grep -Fq 'disable_non_proxied_udp' "$ROOT/chrome/background.js" || {
+    echo 'extension lacks the WebRTC leak guard' >&2
+    exit 1
+}
+grep -Fq 'nnsweb' "$ROOT/chrome/popup.js" || {
+    echo 'extension popup does not handle nnsweb bundles' >&2
+    exit 1
+}
+grep -Fq 'chrome/' "$ROOT/README.md" || {
+    echo 'README does not reference the Chrome extension' >&2
+    exit 1
+}
+# The packaged web client must exist from the build and carry the release
+# version in Chrome form (version) and full form (version_name).
+[[ -f "$ROOT/install_chrome.zip" ]] || {
+    echo 'build.sh did not produce install_chrome.zip' >&2
+    exit 1
+}
+python3 "$ROOT/tools/package-chrome.py" "$ROOT" "$TMPDIR/install_chrome.zip" >/dev/null || {
+    echo 'extension packaging failed' >&2
+    exit 1
+}
+python3 - "$TMPDIR/install_chrome.zip" "$ROOT/chrome/manifest.json" "$EXPECTED_VERSION" <<'PY_CHROME_ZIP'
+import json
+import sys
+import zipfile
+
+
+def chrome_version(raw):
+    parts = []
+    for segment in raw.split("."):
+        if segment.isdigit():
+            parts.append(str(int(segment)))
+        else:
+            break
+    parts = parts[:4]
+    return ".".join(parts) if parts else "0"
+
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    names = set(archive.namelist())
+    packaged = json.loads(archive.read("manifest.json").decode("utf-8"))
+manifest = json.load(open(sys.argv[2], encoding="utf-8"))
+required = {
+    "manifest.json", "background.js", "popup.html", "popup.js",
+} | set(manifest["icons"].values())
+missing = required - names
+assert not missing, f"zip misses {sorted(missing)}"
+assert "README.md" not in names, "package must not ship README.md"
+assert packaged["version"] == chrome_version(sys.argv[3]), packaged
+assert packaged["version_name"] == sys.argv[3], packaged
+PY_CHROME_ZIP
 grep -Fq 'nns-app remote connect' <<<"$help"
 grep -Fq 'nns-app link import' <<<"$help"
 grep -Fq -- '--backend inherit' <<<"$help"

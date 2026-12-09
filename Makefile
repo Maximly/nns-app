@@ -1,4 +1,7 @@
-.PHONY: build test test-macos clean
+.PHONY: build test test-macos clean chrome-package
+
+chrome-package:
+	python3 tools/package-chrome.py . install_chrome.zip
 
 build:
 	./build.sh
@@ -42,4 +45,4 @@ test-macos:
 	./macos/tests/test-static.sh
 
 clean:
-	rm -f install_linux install_macos
+	rm -f install_linux install_macos install_chrome.zip

@@ -185,8 +185,20 @@ INSTALLER
 
 VERSION=$(read_version)
 sync_readme_version "$VERSION"
+
+build_chrome() {
+    local output="$ROOT/install_chrome.zip" version
+    version=$(read_version)
+    python3 "$ROOT/tools/package-chrome.py" "$ROOT" "$output" || {
+        printf 'ERROR: Chrome extension packaging failed.\n' >&2
+        exit 1
+    }
+    printf 'Built %s (nns-app version %s)\n' "$output" "$version"
+    checksum "$output"
+}
+
 case "$(uname -s)" in
-    Linux) build_linux ;;
-    Darwin) build_linux; build_macos ;;
+    Linux) build_linux; build_chrome ;;
+    Darwin) build_linux; build_macos; build_chrome ;;
     *) printf 'ERROR: unsupported build host: %s\n' "$(uname -s)" >&2; exit 1 ;;
 esac
