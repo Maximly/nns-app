@@ -3,12 +3,18 @@
   "name": "nns-app Web Client",
   "version": "0.1.0",
   "description": "Routes Chrome traffic through an nns-app gateway web client (.nnsweb profile). Browser-only: other applications are unaffected.",
-  "minimum_chrome_version": "110",
+  "minimum_chrome_version": "124",
   "permissions": [
     "proxy",
     "privacy",
     "storage",
-    "alarms"
+    "alarms",
+    "webRequest",
+    "webRequestAuthProvider"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"

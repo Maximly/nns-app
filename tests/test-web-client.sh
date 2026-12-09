@@ -396,8 +396,9 @@ tls_port=$(awk '{print $2}' "$TEST_TMP/http_port")
     fail 'no local HTTP/TLS port'
 # The egress canary is the local TLS server, so the end-to-end probe
 # (marked connect + TLS handshake + HTTP exchange) is exercised
-# deterministically without external Internet access.
-printf 'WEB_CANARY="127.0.0.1:%s"\n' "$tls_port" \
+# deterministically without external Internet access. Fallbacks are
+# disabled so the failure case below cannot accidentally hit the Internet.
+printf 'WEB_CANARY="127.0.0.1:%s"\nWEB_CANARY_FALLBACKS=""\n' "$tls_port" \
     >>"$(gateway_client_dir localgw browser)/client.cfg"
 : >"$TEST_TMP/bridge.log"
 ( web_proxy_exec localgw.browser ) >"$TEST_TMP/bridge.log" 2>&1 &
@@ -489,8 +490,11 @@ done
 egress=$(curl -sS --max-time 20 -x "https://127.0.0.1:$port" \
     -U "browser:$token" --proxy-insecure \
     "http://127.0.0.1:$port/healthz" -w '|%{http_code}')
-grep -Fq 'nns-web-egress-failed|502' <<<"$egress" ||
+if ! grep -Fq 'nns-web-egress-failed|502' <<<"$egress"; then
+    echo "cfg: $(grep WEB_CANARY "$(gateway_client_dir localgw browser)/client.cfg" | tr '\n' ' ')"
+    echo "bridge2.log:"; cat "$TEST_TMP/bridge2.log"
     fail "egress probe did not report upstream failure: $egress"
+fi
 kill "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 BRIDGE_PID=; HTTP_PID=

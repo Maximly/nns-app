@@ -702,7 +702,8 @@ web_proxy_exec() {
     exec python3 - "$WEB_PORT" "$WEB_INSTANCE_CLIENT" "$WEB_TOKEN" \
         "$cert" "$key" "$mark" "${PUBLIC_HOST:-}" \
         "$(gateway_web_client_state_file "$WEB_INSTANCE_GATEWAY" "$WEB_INSTANCE_CLIENT")" \
-        "${WEB_CANARY:-example.com:443}" \
+        "${WEB_CANARY:-example.com:443}" "${WEB_STRICT_AUTH:-0}" \
+        "${WEB_CANARY_FALLBACKS}" \
         <<'PY_NNS_WEB_PROXY'
 """nns-app web client bridge: HTTPS CONNECT proxy with token auth.
 
@@ -744,8 +745,14 @@ mark = int(sys.argv[6])
 public_host = sys.argv[7].lower()
 state_file = sys.argv[8] if len(sys.argv) > 8 else ""
 canary = (sys.argv[9] if len(sys.argv) > 9 else "") or "example.com:443"
+strict_auth = (sys.argv[10] if len(sys.argv) > 10 else "") == "1"
+fallbacks = (
+    sys.argv[11] if len(sys.argv) > 11 else
+    "example.com:443 one.one.one.one:443 www.google.com:443"
+).split()
 
 SESSION_TTL = 12 * 3600
+PROBE_ATTEMPT_TIMEOUT = 4
 SESSIONS = {}
 SESSIONS_LOCK = threading.Lock()
 LAST_STATE_WRITE = 0.0
@@ -765,6 +772,22 @@ def touch_state():
             fh.write("%d\n" % int(now))
     except OSError:
         pass
+
+
+LAST_SUCCESS = 0.0
+LAST_SUCCESS_LOCK = threading.Lock()
+
+
+def note_success():
+    """A tunnel reached its destination: real traffic proves the egress."""
+    global LAST_SUCCESS
+    with LAST_SUCCESS_LOCK:
+        LAST_SUCCESS = time.time()
+
+
+def recent_success(window=300):
+    with LAST_SUCCESS_LOCK:
+        return (time.time() - LAST_SUCCESS) < window
 
 # The bridge's tiny HTTP endpoints (register/healthz) are called cross-origin
 # from the extension service worker, so they must answer CORS preflights and
@@ -933,29 +956,28 @@ def connect_target(target, timeout=15):
     return upstream
 
 
-def health_probe():
-    """End-to-end probe: marked egress connect + TLS handshake + one HTTP
-    exchange against the canary. 200 only when the whole chain succeeds."""
+def probe_once(canary_target):
+    """One marked egress attempt: TCP connect + TLS handshake + HTTP
+    exchange. Any single success proves the full path end to end."""
     upstream = None
     try:
-        upstream = connect_target(canary.encode("utf-8"), timeout=8)
-        host = canary.split(":", 1)[0]
+        upstream = connect_target(canary_target.encode("utf-8"), timeout=PROBE_ATTEMPT_TIMEOUT)
+        host = canary_target.split(":", 1)[0]
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
         with context.wrap_socket(upstream, server_hostname=host) as tls_sock:
             upstream = None  # owned by the TLS wrapper now
-            tls_sock.settimeout(8)
+            tls_sock.settimeout(PROBE_ATTEMPT_TIMEOUT)
             tls_sock.sendall(
                 b"GET / HTTP/1.0\r\nHost: " + host.encode("utf-8") + b"\r\n\r\n"
             )
             data = tls_sock.recv(64)
             if not data:
                 raise OSError("no HTTP response from canary")
-        return b"nns-web-ok", True
-    except Exception as exc:
-        log("health egress probe failed: %s" % (exc,))
-        return b"nns-web-egress-failed", False
+        return True
+    except Exception:
+        return False
     finally:
         if upstream is not None:
             try:
@@ -964,8 +986,31 @@ def health_probe():
                 pass
 
 
+def health_probe():
+    """End-to-end probe against the configured canary, then a built-in
+    fallback list: VPN exits block individual destinations, so any single
+    success proves the path; only total failure reports egress broken."""
+    seen = set()
+    for candidate in [canary] + fallbacks:
+        candidate = candidate.strip()
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if probe_once(candidate):
+            return b"nns-web-ok", True
+    log("health egress probe failed for all canaries: %s" % (", ".join(sorted(seen))))
+    return b"nns-web-egress-failed", False
+
+
 def send_health_response(tls_conn):
-    body, ok = health_probe()
+    _, probe_ok = health_probe()
+    # The synthetic probe can false-negative on exits that block the
+    # canaries; successful tunnel traffic within the window is ground truth
+    # and reports healthy regardless.
+    ok = probe_ok or recent_success()
+    log("healthz: probe_ok=%s recent_success=%s -> %s" % (
+        probe_ok, recent_success(), "ok" if ok else "egress-failed"))
+    body = b"nns-web-ok" if ok else b"nns-web-egress-failed"
     status = b"HTTP/1.1 200 OK" if ok else b"HTTP/1.1 502 Bad Gateway"
     tls_conn.sendall(
         status + b"\r\n" + CORS_HEADERS + b"Content-Length: "
@@ -1087,14 +1132,13 @@ def handle(tls_conn):
             tls_conn.sendall(RESP_400)
             return
 
-        # Authorize by the client credential or by a session registered for
-        # this client IP. The session is the dialog-free browser flow: the
-        # extension registers with the bundle token before enabling the
-        # proxy. Basic remains for non-browser clients and as a fallback.
-        # Sessions are IP-scoped: devices behind the same NAT/CGNAT share an
-        # active session — an accepted, documented tradeoff for the
-        # dialog-free UX (see the README's security notes).
-        if not check_auth(head) and not session_valid(peer_ip):
+        # Authorize by the client credential (Basic), or by a session
+        # registered for this client IP when the strict mode is off.
+        # Strict mode (WEB_STRICT_AUTH=1) requires proof of credential
+        # possession on every connection: the browser's onAuthRequired
+        # handler supplies it automatically, so the flow stays dialog-free
+        # while NAT/CGNAT neighbors cannot ride an IP session.
+        if not check_auth(head) and not (not strict_auth and session_valid(peer_ip)):
             tls_conn.sendall(RESP_407)
             return
         touch_state()
@@ -1109,6 +1153,7 @@ def handle(tls_conn):
                 log("connect to %s failed: %s" % (target, exc))
                 tls_conn.sendall(RESP_502)
                 return
+            note_success()
             tls_conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         else:
             # Absolute-form proxy request (e.g. curl for http:// URLs through
@@ -1120,6 +1165,7 @@ def handle(tls_conn):
                 log("connect to %s failed: %s" % (target, exc))
                 tls_conn.sendall(RESP_502)
                 return
+            note_success()
             decoded = target.decode("ascii", "replace")
             path = decoded.split("/", 3)[3] if decoded.count("/") >= 3 else ""
             if not path.startswith("/"):

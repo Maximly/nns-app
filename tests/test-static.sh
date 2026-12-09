@@ -226,6 +226,30 @@ grep -Fq 'check_bearer(head)' "$INSTALLER" || {
     echo 'direct healthz is not credential-gated (external probe abuse)' >&2
     exit 1
 }
+grep -Fq 'webRequestAuthProvider' "$ROOT/chrome/manifest.json" || {
+    echo 'extension cannot answer proxy auth challenges (webRequestAuthProvider missing)' >&2
+    exit 1
+}
+grep -Fq '"minimum_chrome_version": "124"' "$ROOT/chrome/manifest.json" || {
+    echo 'extension must require Chrome 124+ (proxy onAuthRequired fix)' >&2
+    exit 1
+}
+grep -Fq 'onAuthRequired' "$ROOT/chrome/background.js" || {
+    echo 'extension lacks the automatic proxy auth handler' >&2
+    exit 1
+}
+grep -Fq 'WEB_STRICT_AUTH' "$INSTALLER" || {
+    echo 'bridge lacks the strict per-connection auth toggle' >&2
+    exit 1
+}
+grep -Fq 'recent_success' "$INSTALLER" || {
+    echo 'bridge must treat real tunnel traffic as health ground truth' >&2
+    exit 1
+}
+grep -Fq 'kickRecover' "$ROOT/chrome/background.js" || {
+    echo 'extension must re-verify promptly when browsing resumes' >&2
+    exit 1
+}
 grep -Fq 'wrap_socket(upstream' "$INSTALLER" || {
     echo 'health probe does not verify TLS/HTTP reachability' >&2
     exit 1

@@ -22,7 +22,7 @@
 "use strict";
 
 const WEBRTC_POLICY = "disable_non_proxied_udp";
-const HEALTH_TIMEOUT_MS = 12000;
+const HEALTH_TIMEOUT_MS = 15000;
 const RECOVER_ALARM = "nns-web-recover";
 const RECOVER_PERIOD_MINUTES = 5;
 
@@ -231,6 +231,7 @@ async function connectTask(gen) {
   const wasConnected = Boolean(state.connected);
   const wasId = state.connectedId;
   const switching = wasConnected && profile.id !== wasId;
+  resetAuthFailures();
 
   await chrome.storage.local.set({
     connecting: true,
@@ -328,6 +329,7 @@ async function connectTask(gen) {
 // through an explicit user disconnect.
 async function disconnectTask() {
   await chrome.alarms.clear(RECOVER_ALARM);
+  resetAuthFailures();
   await chrome.proxy.settings.clear({ scope: "regular" });
   // Release control instead of re-writing a captured value: another
   // configuration source may have taken over meanwhile.
@@ -412,6 +414,85 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     runExclusive(recoverTask).catch(() => {});
   }
 });
+
+// Automatic proxy authentication: answer Chrome's 407 challenges with the
+// connected profile's credential, so browsing stays dialog-free even when
+// the bridge requires per-connection Basic auth (WEB_STRICT_AUTH) and no
+// IP-session fallback exists. Challenge-scoped: only PROXY challenges for
+// the connected gateway are answered — never website logins, never other
+// proxies — and repeated rejections cancel the request instead of looping.
+const AUTH_RETRY_LIMIT = 3;
+const AUTH_FAIL_WINDOW_MS = 10 * 60 * 1000;
+const authFailures = new Map(); // "host:port" -> { count, since }
+
+function recordAuthFailure(profile) {
+  const key = `${profile.host}:${profile.port}`;
+  const now = Date.now();
+  const entry = authFailures.get(key);
+  if (!entry || now - entry.since > AUTH_FAIL_WINDOW_MS) {
+    authFailures.set(key, { count: 1, since: now });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function authFailureCount(profile) {
+  const key = `${profile.host}:${profile.port}`;
+  const entry = authFailures.get(key);
+  return entry && Date.now() - entry.since <= AUTH_FAIL_WINDOW_MS ? entry.count : 0;
+}
+
+function resetAuthFailures() {
+  authFailures.clear();
+}
+
+// Active browsing just challenged our proxy: re-verify promptly so a stale
+// degraded badge clears as soon as traffic flows again, not only when the
+// 5-minute alarm happens to fire. Debounced to one check per minute.
+let lastRecoverKick = 0;
+function kickRecover() {
+  const now = Date.now();
+  if (now - lastRecoverKick < 60 * 1000) return;
+  lastRecoverKick = now;
+  runExclusive(recoverTask).catch(() => {});
+}
+
+chrome.webRequest.onAuthRequired.addListener(
+  (details, callback) => {
+    (async () => {
+      if (!details || !details.isProxy) {
+        callback({}); // never answer website authentication challenges
+        return;
+      }
+      const challenger = details.challenger || {};
+      const state = await getState();
+      const profile = findProfile(state, state.connectedId);
+      if (
+        !state.connected ||
+        !profile ||
+        challenger.host !== profile.host ||
+        challenger.port !== profile.port
+      ) {
+        callback({}); // not our proxy: leave the challenge to Chrome
+        return;
+      }
+      if (authFailureCount(profile) >= AUTH_RETRY_LIMIT) {
+        callback({ cancel: true }); // stop looping on a rejected credential
+        return;
+      }
+      recordAuthFailure(profile);
+      callback({
+        authCredentials: {
+          username: profile.username,
+          password: profile.token,
+        },
+      });
+      kickRecover();
+    })().catch(() => callback({}));
+  },
+  { urls: ["<all_urls>"] },
+  ["asyncBlocking"]
+);
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {

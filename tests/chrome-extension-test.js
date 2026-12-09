@@ -59,6 +59,7 @@ function makeChrome() {
     startup: [],
     installed: [],
     proxyError: [],
+    authRequired: [],
   };
 
   const chrome = {
@@ -97,6 +98,13 @@ function makeChrome() {
       onProxyError: {
         addListener(fn) {
           listeners.proxyError.push(fn);
+        },
+      },
+    },
+    webRequest: {
+      onAuthRequired: {
+        addListener(fn) {
+          listeners.authRequired.push(fn);
         },
       },
     },
@@ -470,6 +478,32 @@ async function main() {
     assert(m.proxy.value === null, "proxy still configured after removal");
     assert(m.state.profiles.length === 0, "profile not removed");
     assert(m.state.selectedId === null, "selectedId not cleared");
+  });
+
+  // 15. Automatic proxy auth handler: challenge-scoped, connected-profile
+  // credentials, retry cap, never answers website/foreign challenges.
+  await scenario("automatic proxy auth handler", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    const handler = m.listeners.authRequired[0];
+    const answer = (details) => new Promise((resolve) => handler(details, resolve));
+
+    const mine = { isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407 };
+    let r = await answer(mine);
+    assert(r.authCredentials && r.authCredentials.username === "browser" &&
+      r.authCredentials.password === "tok", "wrong credentials supplied");
+    r = await answer({ isProxy: false, challenger: { host: "example.com", port: 443 }, statusCode: 401 });
+    assert(!r.authCredentials && !r.cancel, "answered a website challenge");
+    r = await answer({ isProxy: true, challenger: { host: "evil.example", port: 45000 }, statusCode: 407 });
+    assert(!r.authCredentials && !r.cancel, "answered a foreign proxy challenge");
+    await answer(mine);
+    await answer(mine);
+    r = await answer(mine);
+    assert(r.cancel === true, "retry cap not enforced");
   });
 
   console.log("Chrome extension state-machine regression tests passed.");

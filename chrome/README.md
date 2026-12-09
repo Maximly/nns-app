@@ -68,10 +68,20 @@ Because the bridge accepts the registered client IP, Chrome never sees a
 `407` and no proxy login dialog appears. Security tradeoff (accepted
 product decision): sessions are IP-scoped, so devices behind the same
 NAT/CGNAT as an authenticated browser can use the bridge while the session
-lives. The classic Basic credential remains the fallback for non-browser
-clients and for bridges that predate registration — in that case Chrome
-shows its native proxy login once (username = client name, password =
-token from the popup) and caches it.
+lives.
+
+Hardened mode: set `WEB_STRICT_AUTH=1` in the client record (or the
+gateway config) and restart the bridge unit — tunnels then require the
+client credential on every connection, and the extension answers Chrome's
+proxy challenge automatically via `webRequest.onAuthRequired` (Chrome
+124+), so the flow stays dialog-free without IP sessions. The classic
+Basic credential remains the fallback for non-browser clients.
+
+The health probe tries the configured canary (`WEB_CANARY`, default
+`example.com:443`) and then a built-in fallback list
+(`WEB_CANARY_FALLBACKS`; `one.one.one.one:443`, `www.google.com:443`):
+VPN exits block individual destinations, so any single successful
+TCP+TLS+HTTP exchange proves the path.
 
 ## Packaging
 

@@ -67,10 +67,23 @@ Highlights are grouped by major release series. Individual patch and minor relea
   applied the exact requested proxy endpoint, protects the bundle token
   during gateway switches (registration rides the end-to-end TLS tunnel to
   the target bridge), and reports WebRTC leak-guard failures instead of
-  swallowing them. `/healthz` became an end-to-end probe: the direct form
+  swallowing them. The extension now answers Chrome's proxy
+  authentication challenges automatically
+  (`webRequestAuthProvider`, Chrome 124+): challenge-scoped to the
+  connected gateway, retry-capped, never answering website or foreign
+  proxy challenges — which enables a hardened bridge mode
+  (`WEB_STRICT_AUTH=1`) where every tunnel proves possession of the client
+  credential, eliminating the IP-session NAT/CGNAT tradeoff while staying
+  dialog-free. `/healthz` became an end-to-end probe: the direct form
   requires the bearer token, and it answers 200 only after a marked
   egress TCP connect, TLS handshake, and HTTP exchange against the
-  canary succeed, so the extension distinguishes bridge reachability,
+  canary succeed; the probe falls back across a built-in canary list
+  (`example.com`, Cloudflare, Google) because VPN exits block individual
+  destinations, and any single success proves the path; successful tunnel
+  traffic within five minutes is ground truth and reports healthy even
+  when every canary is blocked, and each answered auth challenge re-checks
+  the bridge promptly, so the badge clears as soon as real browsing flows
+  again, so the extension distinguishes bridge reachability,
   authentication, and upstream failure, and the extension state machine
   was rebuilt: connection state is transactional (never Disconnected while
   a proxy is set), the selected profile is separate from the connected
