@@ -49,39 +49,33 @@ proxy certificate, so trust must come from the OS store.
 
 ## Connecting (no proxy login dialog)
 
-On Connect the extension first registers a short-lived session at the
-bridge (`POST /register` with the bundle token), then enables the proxy and
-verifies it end to end: the extension confirms Chrome applied the exact
-requested endpoint, and the bridge's `/healthz` answers 200 only after its
-own marked egress probe (TCP connect + TLS handshake + HTTP exchange
-against a canary) succeeds. The direct healthz form requires the bearer
-token so external callers cannot trigger upstream connections; the
-tunneled form is credential-gated by the tunnel auth. The badge shows
-`ON` only after that verification passes. A periodic alarm (5 minutes)
-refreshes the session and self-heals: if the bridge goes down the badge
+On Connect the extension enables the proxy, verifies Chrome applied the
+exact requested endpoint, and checks the tunnel end to end: the bridge's
+`/healthz` answers 200 only after its own marked egress probe (TCP + TLS +
+HTTP against canaries) succeeds or recent tunnel traffic proves the path.
+The badge shows `ON` only after that verification passes. A periodic alarm
+(5 minutes) re-checks and self-heals: if the bridge goes down the badge
 shows `!` while the proxy stays configured (fail-closed), and it flips
 back to `ON` by itself when the bridge returns. The proxy is cleared only
 by an explicit Disconnect. The WebRTC leak guard is verified after being
 set; if another extension or policy blocks it, the popup warns explicitly.
 
-Because the bridge accepts the registered client IP, Chrome never sees a
-`407` and no proxy login dialog appears. Security tradeoff (accepted
-product decision): sessions are IP-scoped, so devices behind the same
-NAT/CGNAT as an authenticated browser can use the bridge while the session
-lives.
-
-Hardened mode: set `WEB_STRICT_AUTH=1` in the client record (or the
-gateway config) and restart the bridge unit — tunnels then require the
-client credential on every connection, and the extension answers Chrome's
-proxy challenge automatically via `webRequest.onAuthRequired` (Chrome
-124+), so the flow stays dialog-free without IP sessions. The classic
-Basic credential remains the fallback for non-browser clients.
+Authentication is **strict per-connection Basic by default**
+(`WEB_STRICT_AUTH=1`): every tunnel must present the client credential.
+Chrome's 407 challenges are answered automatically by the extension via
+`webRequest.onAuthRequired` (Chrome 124+), so browsing stays dialog-free
+with no IP sessions and no session registration. The classic Basic
+credential also serves non-browser clients (curl and similar). Legacy
+mode (`WEB_STRICT_AUTH=0`) restores IP-session authorization for
+environments where the auth handler cannot run.
 
 The health probe tries the configured canary (`WEB_CANARY`, default
 `example.com:443`) and then a built-in fallback list
 (`WEB_CANARY_FALLBACKS`; `one.one.one.one:443`, `www.google.com:443`):
 VPN exits block individual destinations, so any single successful
-TCP+TLS+HTTP exchange proves the path.
+exchange proves the path. Canary certificates are verified against the
+system CA store; `WEB_CANARY_INSECURE=1` disables verification for
+self-signed test canaries.
 
 ## Packaging
 
@@ -190,9 +184,9 @@ Chrome cannot connect to the bridge at all. Work through:
 
 - No per-site split routing yet (the proxy is fixed for everything); a PAC
   mode with bypass lists is a natural next step.
-- Sessions are IP-scoped (see "Connecting"): browsers behind the same NAT
-  share an active session. Revoking/rotating the client restarts the
-  bridge and invalidates sessions.
+- Legacy mode (`WEB_STRICT_AUTH=0`) is IP-scoped: browsers behind the
+  same NAT share an active session. Default strict mode has no such
+  limitation. Revoking/rotating the client restarts the bridge.
 - Publishing on the Chrome Web Store needs a privacy policy and a
-  justification for the `proxy` permission; loading unpacked has no such
-  requirements.
+  justification for the `proxy`, `webRequest` and `webRequestAuthProvider`
+  permissions; loading unpacked has no such requirements.

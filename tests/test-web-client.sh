@@ -398,7 +398,9 @@ tls_port=$(awk '{print $2}' "$TEST_TMP/http_port")
 # (marked connect + TLS handshake + HTTP exchange) is exercised
 # deterministically without external Internet access. Fallbacks are
 # disabled so the failure case below cannot accidentally hit the Internet.
-printf 'WEB_CANARY="127.0.0.1:%s"\nWEB_CANARY_FALLBACKS=""\n' "$tls_port" \
+# This segment covers the legacy (session) mode; the strict mode is
+# exercised in a dedicated segment below.
+printf 'WEB_CANARY="127.0.0.1:%s"\nWEB_CANARY_FALLBACKS=""\nWEB_CANARY_INSECURE="1"\nWEB_STRICT_AUTH="0"\n' "$tls_port" \
     >>"$(gateway_client_dir localgw browser)/client.cfg"
 : >"$TEST_TMP/bridge.log"
 ( web_proxy_exec localgw.browser ) >"$TEST_TMP/bridge.log" 2>&1 &
@@ -495,6 +497,36 @@ if ! grep -Fq 'nns-web-egress-failed|502' <<<"$egress"; then
     echo "bridge2.log:"; cat "$TEST_TMP/bridge2.log"
     fail "egress probe did not report upstream failure: $egress"
 fi
+# --- strict mode (the default): per-connection credentials only ----------
+kill "$BRIDGE_PID" 2>/dev/null || true
+wait "$BRIDGE_PID" 2>/dev/null || true
+printf 'WEB_STRICT_AUTH="1"\n' >>"$(gateway_client_dir localgw browser)/client.cfg"
+: >"$TEST_TMP/bridge3.log"
+( web_proxy_exec localgw.browser ) >"$TEST_TMP/bridge3.log" 2>&1 &
+BRIDGE_PID=$!
+ready=off
+for _ in $(seq 1 100); do
+    grep -Fq 'bridge listening' "$TEST_TMP/bridge3.log" && { ready=on; break; }
+    sleep 0.1
+done
+[[ "$ready" == on ]] || { cat "$TEST_TMP/bridge3.log"; fail 'third bridge did not become ready'; }
+# A registered IP session must NOT authorize tunnels in strict mode.
+if curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
+    "http://127.0.0.1:$http_port/payload.txt" >/dev/null 2>&1; then
+    fail 'strict mode authorized a tunnel by IP session'
+fi
+# The Basic credential authorizes tunnels in strict mode.
+strict_body=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
+    -U "browser:$token" --proxy-insecure "http://127.0.0.1:$http_port/payload.txt")
+[[ "$strict_body" == nns-web-payload ]] || fail "strict basic tunnel mismatch: $strict_body"
+# Tunneled healthz without credentials is refused (strict endpoints too).
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+    -x "https://127.0.0.1:$port" --proxy-insecure "http://127.0.0.1:$port/healthz")
+[[ "$code" == 403 ]] || fail "strict healthz without credentials returned $code"
+# Tunneled healthz with the credential works end to end.
+strict_health=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
+    -U "browser:$token" --proxy-insecure "http://127.0.0.1:$port/healthz")
+[[ "$strict_health" == nns-web-ok ]] || fail "strict healthz mismatch: $strict_health"
 kill "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 BRIDGE_PID=; HTTP_PID=

@@ -2399,6 +2399,7 @@ gateway_client_load() {
     WEB_CANARY=${WEB_CANARY:-}
     WEB_STRICT_AUTH=${WEB_STRICT_AUTH:-}
     WEB_CANARY_FALLBACKS=${WEB_CANARY_FALLBACKS:-}
+    WEB_CANARY_INSECURE=${WEB_CANARY_INSECURE:-}
     case "$ROUTE_MODE" in full|split) ;; *) die "Invalid route mode in $file." ;; esac
     case "$ACCESS" in
         openvpn|web) ;;

@@ -53,28 +53,25 @@ Highlights are grouped by major release series. Individual patch and minor relea
   (update-ca-certificates / update-ca-trust / NSS). A supplied bundle is
   also copied into the extension directory as `preload.json`, which the
   extension auto-imports on first run, so after the Load unpacked click
-  only Connect remains. Tunnel authorization uses the dialog-free session
-  model (the extension registers a short-lived IP session with the bundle
-  token before enabling the proxy; the classic Basic credential remains
-  the non-browser fallback). Sessions are IP-scoped — devices behind the
-  same NAT/CGNAT share an active session — an accepted product tradeoff
-  documented in the README; `rotate`/`revoke` invalidate sessions via the
-  bridge restart. The state machine serializes every operation (connect,
-  disconnect, recovery, profile selection/import/removal, startup
-  migration) with a generation token issued when a task starts, records
-  `connected` only after the verified proxy is applied and completes the
-  transition only after the end-to-end probe passes, verifies that Chrome
-  applied the exact requested proxy endpoint, protects the bundle token
-  during gateway switches (registration rides the end-to-end TLS tunnel to
-  the target bridge), and reports WebRTC leak-guard failures instead of
-  swallowing them. The extension now answers Chrome's proxy
-  authentication challenges automatically
-  (`webRequestAuthProvider`, Chrome 124+): challenge-scoped to the
-  connected gateway, retry-capped, never answering website or foreign
-  proxy challenges — which enables a hardened bridge mode
-  (`WEB_STRICT_AUTH=1`) where every tunnel proves possession of the client
-  credential, eliminating the IP-session NAT/CGNAT tradeoff while staying
-  dialog-free. `/healthz` became an end-to-end probe: the direct form
+  only Connect remains. Authentication is strict per-connection Basic by
+  default (`WEB_STRICT_AUTH=1`): every tunnel proves possession of the
+  client credential, IP sessions no longer authorize anything by default
+  (legacy mode remains as an explicit opt-out), and the extension answers
+  Chrome's 407 challenges automatically via `webRequest.onAuthRequired`
+  (Chrome 124+) — no dialogs, no IP authorization, no session
+  registration. The auth handler is challenge-scoped (proxy only, the
+  connected or pending profile's gateway, effective proxy endpoint
+  verified before credentials are supplied), retries are counted per
+  request, a pending profile covers the initial-auth race, failed gateway
+  switches keep reporting the still-applied previous connection, periodic
+  recovery revalidates proxy ownership and the WebRTC guard, and
+  re-importing the connected profile disconnects first so the stored
+  configuration can never diverge from the applied one. The health probe
+  verifies canary certificates against the system CA store
+  (`WEB_CANARY_INSECURE=1` opts out for self-signed test canaries), and
+  individual proxy errors no longer flip the badge: the end-to-end health
+  check alone arbitrates the blocked state. `/healthz` became an
+  end-to-end probe: the direct form
   requires the bearer token, and it answers 200 only after a marked
   egress TCP connect, TLS handshake, and HTTP exchange against the
   canary succeed; the probe falls back across a built-in canary list
@@ -83,7 +80,11 @@ Highlights are grouped by major release series. Individual patch and minor relea
   traffic within five minutes is ground truth and reports healthy even
   when every canary is blocked, and each answered auth challenge re-checks
   the bridge promptly, so the badge clears as soon as real browsing flows
-  again, so the extension distinguishes bridge reachability,
+  again. Individual proxy errors no longer flip the badge (dead hosts
+  behind the tunnel fail the same way): the end-to-end health check alone
+  arbitrates the blocked state, and auth-challenge retries are counted per
+  request, so normal browsing never trips the rejection cap,
+  so the extension distinguishes bridge reachability,
   authentication, and upstream failure, and the extension state machine
   was rebuilt: connection state is transactional (never Disconnected while
   a proxy is set), the selected profile is separate from the connected

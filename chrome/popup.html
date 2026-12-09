@@ -63,12 +63,12 @@
   <p id="status">Loading…</p>
 
   <details>
-    <summary>Proxy login (fallback only)</summary>
+    <summary>Manual credential entry</summary>
     <p class="small">
-      Normally the extension registers a session at the bridge and no login
-      appears. Only if the bridge cannot accept registration does Chrome ask
-      for a proxy username and password once and remember them — use the
-      values below when the login prompt appears.
+      The extension answers proxy authentication automatically; Chrome
+      shows no login dialog. If the bridge rejects the credential (a
+      rotated token), re-import the current .nnsweb bundle. The values
+      below are for manual proxy clients (curl and similar), not Chrome.
     </p>
     <p class="small">
       username: <code id="user">—</code><br>

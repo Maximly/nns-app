@@ -156,8 +156,20 @@ grep -Fq 'Access-Control-Allow-Origin' "$INSTALLER" || {
     echo 'bridge endpoints lack CORS support for extension fetches' >&2
     exit 1
 }
-grep -Fq 'registerSession' "$ROOT/chrome/background.js" || {
-    echo 'extension does not register bridge sessions' >&2
+if grep -Fq 'registerSession' "$ROOT/chrome/background.js"; then
+    echo 'extension still performs legacy IP-session registration' >&2
+    exit 1
+fi
+grep -Fq 'pendingAuthProfile' "$ROOT/chrome/background.js" || {
+    echo 'pending profile must cover the initial-auth race' >&2
+    exit 1
+}
+grep -Fq 'WEB_STRICT_AUTH:-1' "$INSTALLER" || {
+    echo 'strict per-connection authentication must be the default' >&2
+    exit 1
+}
+grep -Fq 'canary_insecure' "$INSTALLER" || {
+    echo 'canary TLS verification must default to on (opt-out only)' >&2
     exit 1
 }
 grep -Fq 'healthz' "$ROOT/chrome/background.js" || {
@@ -190,8 +202,8 @@ grep -Fq 'connectedId' "$ROOT/chrome/background.js" || {
     echo 'selected vs connected profile split missing' >&2
     exit 1
 }
-grep -Fq 'classifyProxyError' "$ROOT/chrome/background.js" || {
-    echo 'proxy error classification missing' >&2
+grep -Fq 'GUIDANCE.tunnel' "$ROOT/chrome/background.js" || {
+    echo 'failure classification guidance missing' >&2
     exit 1
 }
 grep -Fq 'webRTCIPHandlingPolicy.clear' "$ROOT/chrome/background.js" || {
@@ -248,6 +260,14 @@ grep -Fq 'recent_success' "$INSTALLER" || {
 }
 grep -Fq 'kickRecover' "$ROOT/chrome/background.js" || {
     echo 'extension must re-verify promptly when browsing resumes' >&2
+    exit 1
+}
+grep -Fq 'sole arbiter of the blocked state' "$ROOT/chrome/background.js" || {
+    echo 'individual proxy errors must not flip the badge; health check arbitrates' >&2
+    exit 1
+}
+grep -Fq 'requestId' "$ROOT/chrome/background.js" || {
+    echo 'auth retry cap must count per request, not per challenge' >&2
     exit 1
 }
 grep -Fq 'wrap_socket(upstream' "$INSTALLER" || {

@@ -251,7 +251,7 @@ reset_gateway_client_vars() {
     CLIENT_NAME="" STATUS="" CERT_SERIAL="" CREATED_AT="" REVOKED_AT=""
     GENERATION="" CLOAK_UID="" FIXED_IP="" ROUTE_MODE="full"
     ACCESS="openvpn" WEB_PORT="" WEB_TOKEN="" WEB_CANARY=""
-    WEB_STRICT_AUTH="" WEB_CANARY_FALLBACKS=""
+    WEB_STRICT_AUTH="" WEB_CANARY_FALLBACKS="" WEB_CANARY_INSECURE=""
 }
 
 required_binary() {

@@ -702,8 +702,8 @@ web_proxy_exec() {
     exec python3 - "$WEB_PORT" "$WEB_INSTANCE_CLIENT" "$WEB_TOKEN" \
         "$cert" "$key" "$mark" "${PUBLIC_HOST:-}" \
         "$(gateway_web_client_state_file "$WEB_INSTANCE_GATEWAY" "$WEB_INSTANCE_CLIENT")" \
-        "${WEB_CANARY:-example.com:443}" "${WEB_STRICT_AUTH:-0}" \
-        "${WEB_CANARY_FALLBACKS}" \
+        "${WEB_CANARY:-example.com:443}" "${WEB_STRICT_AUTH:-1}" \
+        "${WEB_CANARY_INSECURE:-0}" "${WEB_CANARY_FALLBACKS}" \
         <<'PY_NNS_WEB_PROXY'
 """nns-app web client bridge: HTTPS CONNECT proxy with token auth.
 
@@ -745,9 +745,10 @@ mark = int(sys.argv[6])
 public_host = sys.argv[7].lower()
 state_file = sys.argv[8] if len(sys.argv) > 8 else ""
 canary = (sys.argv[9] if len(sys.argv) > 9 else "") or "example.com:443"
-strict_auth = (sys.argv[10] if len(sys.argv) > 10 else "") == "1"
+strict_auth = (sys.argv[10] if len(sys.argv) > 10 else "1") != "0"
+canary_insecure = (sys.argv[11] if len(sys.argv) > 11 else "") == "1"
 fallbacks = (
-    sys.argv[11] if len(sys.argv) > 11 else
+    sys.argv[12] if len(sys.argv) > 12 else
     "example.com:443 one.one.one.one:443 www.google.com:443"
 ).split()
 
@@ -964,8 +965,12 @@ def probe_once(canary_target):
         upstream = connect_target(canary_target.encode("utf-8"), timeout=PROBE_ATTEMPT_TIMEOUT)
         host = canary_target.split(":", 1)[0]
         context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+        if canary_insecure:
+            # Custom canaries (tests, private exit checks) may present
+            # self-signed certificates; built-in canaries are always
+            # verified against the system CA store.
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
         with context.wrap_socket(upstream, server_hostname=host) as tls_sock:
             upstream = None  # owned by the TLS wrapper now
             tls_sock.settimeout(PROBE_ATTEMPT_TIMEOUT)
@@ -1107,9 +1112,11 @@ def handle(tls_conn):
         # Endpoint authorization: direct origin-form requests must carry
         # the bearer token (external callers must not trigger upstream
         # connections); tunneled absolute-form requests are covered by the
-        # tunnel authorization (client credential or registered session).
+        # tunnel authorization. Strict mode removes the IP-session path
+        # here too: only proof of credential possession authorizes.
         if normalized_from_absolute:
-            endpoint_ok = check_auth(head) or session_valid(peer_ip)
+            endpoint_ok = check_auth(head) or (
+                not strict_auth and session_valid(peer_ip))
         else:
             endpoint_ok = check_bearer(head)
 

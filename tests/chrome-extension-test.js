@@ -375,34 +375,24 @@ async function main() {
     assert(m.state.activeId === undefined, "legacy activeId not removed");
   });
 
-  // 10. Session registration flow: register before proxy; failure → auth fallback.
-  await scenario("session registration flow", async (m, ctx) => {
-    let registerWorks = true;
-    const registerCalls = [];
-    ctx.fetch = async (url, options) => {
-      if (url.endsWith("/register")) {
-        registerCalls.push(url);
-        if (registerWorks) return { ok: true, status: 200, json: async () => ({ ok: true }) };
-        return { ok: false, status: 403, json: async () => ({ ok: false }) };
-      }
-      if (url.endsWith("/healthz")) {
-        if (registerWorks) return { ok: true, status: 200, text: async () => "nns-web-ok" };
-        return { ok: false, status: 407, text: async () => "" };
-      }
+  // 10. No session registration remains; auth failures classify via the probe.
+  await scenario("no session registration; auth classification", async (m, ctx) => {
+    const urls = [];
+    ctx.fetch = async (url) => {
+      urls.push(url);
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
       throw new TypeError("Failed to fetch");
     };
     await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
     await send(m.listeners, "connect");
-    assert(registerCalls.length === 1, "registration was not performed on connect");
-    assert(registerCalls[0].startsWith("https://"), "fresh connect must register directly (https)");
-    assert(m.state.degraded === false, "healthy session connect degraded");
-    assert(m.state.needsLogin === false, "needsLogin set with working registration");
+    assert(!urls.some((u) => u.includes("/register")), "extension still registers sessions");
+    assert(m.state.degraded === false, "healthy connect degraded");
 
-    // Registration broken: fall back to the login-dialog guidance.
-    registerWorks = false;
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: false, status: 407, text: async () => "" };
+      throw new TypeError("Failed to fetch");
+    };
     await send(m.listeners, "connect");
-    assert(m.state.degraded === true, "auth failure not marked degraded");
-    assert(m.state.needsLogin === true, "needsLogin not set on registration failure");
     assert(m.state.errorCode === "auth", "wrong classification: " + m.state.errorCode);
   });
 
@@ -422,16 +412,12 @@ async function main() {
     assert(m.proxy.value === null, "phantom proxy recorded");
   });
 
-  // 12. Gateway switch: the target's registration token goes over https to
-  // the TARGET bridge (end-to-end TLS through the old proxy), never via a
-  // plaintext http request the old gateway could read.
-  await scenario("gateway switch registers via https to target", async (m, ctx) => {
-    const registerUrls = [];
+  // 12. Gateway switch: the proxy moves to B; no session registration, and
+  // the auth handler serves B's credential only for B's challenger.
+  await scenario("gateway switch moves proxy and credentials", async (m, ctx) => {
+    const urls = [];
     ctx.fetch = async (url) => {
-      if (url.endsWith("/register")) {
-        registerUrls.push(url);
-        return { ok: true, status: 200, json: async () => ({ ok: true }) };
-      }
+      urls.push(url);
       if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
       throw new TypeError("Failed to fetch");
     };
@@ -444,11 +430,59 @@ async function main() {
     await send(m.listeners, "connect"); // switch to PROFILE2
     assert(m.state.connectedId === PROFILE2.id, "switch did not connect B");
     assert(m.proxy.value.rules.singleProxy.port === 45001, "proxy not switched to B");
-    const switchUrl = registerUrls[registerUrls.length - 1];
-    assert(switchUrl.startsWith("https://127.0.0.2:45001/register"),
-      "switch registration must be https to the target bridge, got " + switchUrl);
-    assert(registerUrls[0].startsWith("https://127.0.0.1:45000/register"),
-      "fresh registration should be direct https, got " + registerUrls[0]);
+    assert(!urls.some((u) => u.includes("/register")), "switch performed session registration");
+
+    const handler = m.listeners.authRequired[0];
+    const answer = (details) => new Promise((resolve) => handler(details, resolve));
+    const rB = await answer({ isProxy: true, challenger: { host: "127.0.0.2", port: 45001 }, statusCode: 407, requestId: "b1" });
+    assert(rB.authCredentials && rB.authCredentials.password === "tok2",
+      "switch supplied the old profile's credential");
+    const rA = await answer({ isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407, requestId: "a1" });
+    assert(!rA.authCredentials && !rA.cancel, "answered a challenge for the previous gateway");
+  });
+
+  // 12b. Failed switch: the previous proxy still applies, so the state must
+  // stay connected (blocked) to it — never Disconnected while it routes.
+  await scenario("failed switch keeps previous connection", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE, PROFILE2], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    await send(m.listeners, "selectProfile", { id: PROFILE2.id });
+    m.proxy.setFail = true; // setProxy throws; PROFILE's proxy stays applied
+    const resp = await send(m.listeners, "connect");
+    assert(resp.ok === false, "switch should have failed");
+    assert(m.state.connected === true, "failed switch reported Disconnected while the old proxy applies");
+    assert(m.state.connectedId === PROFILE.id, "connectedId lost the old profile");
+    assert(m.state.degraded === true, "failed switch not marked degraded");
+  });
+
+  // 12c. Initial-auth race: a challenge arriving between proxy application
+  // and the connected/connectedId write is answered by the pending profile.
+  await scenario("pending profile answers early auth challenge", async (m, ctx) => {
+    let release;
+    const gate = new Promise((r) => (release = r));
+    const origSet = m.chrome.proxy.settings.set;
+    m.chrome.proxy.settings.set = async (detail) => {
+      await gate;
+      return origSet(detail);
+    };
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    const connecting = send(m.listeners, "connect");
+    await new Promise((r) => setTimeout(r, 20));
+    const handler = m.listeners.authRequired[0];
+    const r = await new Promise((res) =>
+      handler({ isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407, requestId: "early" }, res));
+    release();
+    await connecting;
+    assert(r.authCredentials && r.authCredentials.username === "browser",
+      "pending profile did not answer the early challenge");
   });
 
   // 13. WebRTC leak-guard failure must be reported, not swallowed.
@@ -492,18 +526,46 @@ async function main() {
     const handler = m.listeners.authRequired[0];
     const answer = (details) => new Promise((resolve) => handler(details, resolve));
 
-    const mine = { isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407 };
+    const mine = { isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407, requestId: "req-1" };
     let r = await answer(mine);
     assert(r.authCredentials && r.authCredentials.username === "browser" &&
       r.authCredentials.password === "tok", "wrong credentials supplied");
     r = await answer({ isProxy: false, challenger: { host: "example.com", port: 443 }, statusCode: 401 });
     assert(!r.authCredentials && !r.cancel, "answered a website challenge");
-    r = await answer({ isProxy: true, challenger: { host: "evil.example", port: 45000 }, statusCode: 407 });
+    r = await answer({ isProxy: true, challenger: { host: "evil.example", port: 45000 }, statusCode: 407, requestId: "req-2" });
     assert(!r.authCredentials && !r.cancel, "answered a foreign proxy challenge");
+    // Distinct requests (normal browsing) never trip the retry cap.
+    r = await answer({ ...mine, requestId: "req-3" });
+    assert(r.authCredentials && !r.cancel, "distinct request tripped the retry cap");
+    // The SAME request rechallenged repeatedly = rejected credential → cancel.
     await answer(mine);
     await answer(mine);
     r = await answer(mine);
     assert(r.cancel === true, "retry cap not enforced");
+  });
+
+  // 16. A single proxy error is noise: the end-to-end health check alone
+  // arbitrates the blocked state.
+  await scenario("proxy errors arbitrated by health check", async (m, ctx) => {
+    let healthy = true;
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) {
+        if (healthy) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+        throw new TypeError("Failed to fetch");
+      }
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    assert(m.state.degraded === false, "fresh connect degraded");
+    m.listeners.proxyError[0]({ error: "net::ERR_TUNNEL_CONNECTION_FAILED" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.degraded === false, "a single connection error flipped the badge");
+    healthy = false;
+    // The periodic arbiter runs against the now-failing bridge and blocks.
+    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.degraded === true, "failing health check did not block");
   });
 
   console.log("Chrome extension state-machine regression tests passed.");

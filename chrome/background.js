@@ -6,19 +6,22 @@
 //   connected   — the proxy is configured by this extension
 //   connecting  — an operation is in flight
 //   degraded    — connected, but the last verification failed (fail-closed)
-//   needsLogin  — session registration failed (Basic dialog fallback)
 //   webrtcOk    — the WebRTC leak guard is verified to be in effect
 //   errorCode   — tcp|tls|auth|tunnel|proxy classification for the popup
+//
+// Authentication: strict per-connection Basic by default. Chrome's 407
+// challenges are answered automatically by the onAuthRequired handler with
+// the connected (or pending) profile's credential — no dialogs, no IP
+// sessions, no session registration.
 //
 // Invariants:
 //   - The proxy is cleared ONLY by an explicit disconnect().
 //   - "Disconnected" is never displayed while the proxy is configured.
 //   - "Connected" is never reported until the end-to-end probe passes.
-//   - All state-mutating operations (connect, disconnect, recovery, profile
-//     selection/import/removal, startup migration) run serialized through
-//     runExclusive() with a generation counter that is incremented when a
-//     task STARTS, so an already-running task is never invalidated by a
-//     merely queued one.
+//   - Credentials are supplied only for the gateway Chrome is actually
+//     configured to use (effective proxy verified), never for websites.
+//   - All state-mutating operations run serialized through runExclusive()
+//     with a generation token issued when a task STARTS.
 "use strict";
 
 const WEBRTC_POLICY = "disable_non_proxied_udp";
@@ -34,14 +37,14 @@ const GUIDANCE = {
   tls: "Chrome rejected the bridge certificate. Trust the bridge " +
     "certificate in the OS store (install_chrome does this) and fully " +
     "restart Chrome.",
-  auth: "Chrome cannot authenticate to the bridge. Open any website \u2014 " +
-    "Chrome shows its proxy login dialog once; enter the client name and " +
-    "the token shown in the popup.",
+  auth: "The bridge rejected the client credential. Re-import the current " +
+    ".nnsweb bundle (the token may have been rotated) or rotate the client " +
+    "on the gateway and export a fresh bundle.",
   tunnel: "The bridge accepted the connection but its egress through the " +
     "gateway's exit is failing (upstream tunnel down or data plane broken " +
     "on the gateway). Check the gateway's upstream app and data plane.",
-  proxy: "Chrome could not apply the requested proxy configuration " +
-    "(usually another proxy extension holds control; disable it in " +
+  proxy: "Chrome is not using the requested proxy configuration (usually " +
+    "another proxy extension holds control; disable it in " +
     "chrome://extensions).",
   webrtc: "The WebRTC leak guard could not be verified \u2014 your real IP " +
     "may leak around the tunnel. Disable other extensions that control " +
@@ -71,7 +74,6 @@ function getState() {
     connected: false,
     connecting: false,
     degraded: false,
-    needsLogin: false,
     webrtcOk: true,
     errorCode: "",
     lastError: "",
@@ -127,20 +129,6 @@ async function proxyMatches(profile) {
   }
 }
 
-function classifyProxyError(details) {
-  const reason = (details && (details.error || details.details)) || "";
-  if (reason.includes("CERTIFICATE")) {
-    return { code: "tls", text: `${GUIDANCE.tls} (${reason})` };
-  }
-  if (reason.includes("TUNNEL_CONNECTION_FAILED")) {
-    return { code: "tunnel", text: `${GUIDANCE.tunnel} (${reason})` };
-  }
-  if (reason.includes("PROXY_CONNECTION_FAILED")) {
-    return { code: "tcp", text: `${GUIDANCE.tcp} (${reason})` };
-  }
-  return { code: "tcp", text: `${GUIDANCE.tcp} (${reason})` };
-}
-
 async function fetchJson(url, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
@@ -151,33 +139,9 @@ async function fetchJson(url, options = {}) {
   }
 }
 
-// Register a short-lived bridge session for this client IP with the bundle
-// token: tunnels from this IP are then accepted without a login dialog.
-// Runs directly (https, no proxy configured) or over the proxy — in the
-// latter case the request is an end-to-end TLS tunnel to the bridge, so
-// the bearer token is visible only to the intended bridge, never to the
-// gateway currently carrying the tunnel.
-async function registerSession(profile, scheme = "https") {
-  try {
-    const response = await fetchJson(
-      `${scheme}://${profile.host}:${profile.port}/register`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${profile.token}` },
-        cache: "no-store",
-      }
-    );
-    if (!response.ok) return false;
-    const body = await response.json();
-    return Boolean(body && body.ok === true);
-  } catch (error) {
-    return false;
-  }
-}
-
 // End-to-end verification through the tunnel: the bridge's /healthz only
 // answers 200 after its own marked egress probe (TCP + TLS + HTTP against
-// a canary) succeeds.
+// canaries) succeeds or recent tunnel traffic proves the path.
 async function healthCheck(profile) {
   try {
     const response = await fetchJson(
@@ -220,10 +184,115 @@ async function refreshBadge() {
   }
 }
 
+// --- Automatic proxy authentication ---------------------------------------
+// Chrome's 407 challenges are answered with the profile Chrome is actually
+// configured to use. Rejections repeat the SAME requestId, so retries are
+// counted per request; distinct requests (normal browsing) never trip the
+// cap. The pending profile covers the race between applying the proxy and
+// recording connected/connectedId.
+const AUTH_RETRY_LIMIT = 3;
+const AUTH_RETRY_WINDOW_MS = 10 * 60 * 1000;
+const authRetries = new Map(); // requestId -> { count, since }
+let pendingAuthProfile = null;
+
+function pruneAuthRetries(now) {
+  for (const [id, entry] of authRetries) {
+    if (now - entry.since > AUTH_RETRY_WINDOW_MS) authRetries.delete(id);
+  }
+}
+
+function nextAuthRetryCount(details) {
+  const now = Date.now();
+  pruneAuthRetries(now);
+  const id = details && details.requestId;
+  const entry = authRetries.get(id);
+  if (!entry) {
+    authRetries.set(id, { count: 1, since: now });
+    return 1;
+  }
+  entry.count += 1;
+  entry.since = now;
+  return entry.count;
+}
+
+function resetAuthFailures() {
+  authRetries.clear();
+  pendingAuthProfile = null;
+}
+
+chrome.webRequest.onAuthRequired.addListener(
+  (details, callback) => {
+    (async () => {
+      if (!details || !details.isProxy) {
+        callback({}); // never answer website authentication challenges
+        return;
+      }
+      const challenger = details.challenger || {};
+      const state = await getState();
+      const profile =
+        findProfile(state, state.connectedId) || pendingAuthProfile;
+      if (
+        !profile ||
+        challenger.host !== profile.host ||
+        challenger.port !== profile.port
+      ) {
+        callback({}); // not our proxy: leave the challenge to Chrome
+        return;
+      }
+      // Supply credentials only when Chrome is actually using this profile
+      // as its HTTPS proxy (or is about to: the pending case).
+      if (state.connected && !(await proxyMatches(profile))) {
+        callback({});
+        return;
+      }
+      if (nextAuthRetryCount(details) > AUTH_RETRY_LIMIT) {
+        callback({ cancel: true }); // stop looping on a rejected credential
+        return;
+      }
+      callback({
+        authCredentials: {
+          username: profile.username,
+          password: profile.token,
+        },
+      });
+      kickRecover();
+    })().catch(() => callback({}));
+  },
+  { urls: ["<all_urls>"] },
+  ["asyncBlocking"]
+);
+
+// Active browsing just challenged our proxy: re-verify promptly so a stale
+// degraded badge clears as soon as traffic flows again, not only when the
+// 5-minute alarm happens to fire. Debounced to one check per minute.
+let lastRecoverKick = 0;
+function kickRecover() {
+  const now = Date.now();
+  if (now - lastRecoverKick < 60 * 1000) return;
+  lastRecoverKick = now;
+  runExclusive(recoverTask).catch(() => {});
+}
+
+// --- Connection state machine ---------------------------------------------
+
+async function verifyWebRTC() {
+  try {
+    await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
+    const current = await chrome.privacy.network.webRTCIPHandlingPolicy.get({});
+    return (
+      current.levelOfControl === "controlled_by_this_extension" &&
+      current.value === WEBRTC_POLICY
+    );
+  } catch (error) {
+    return false;
+  }
+}
+
 // Transactional connect. The proxy is configured and VERIFIED first; only
 // then is the connection recorded, and only after the end-to-end probe
 // passes is the operation reported as completed. On failure the state is
-// reconciled with the REAL proxy configuration.
+// reconciled with the REAL proxy configuration — a failed switch must not
+// claim Disconnected while the previous proxy still routes traffic.
 async function connectTask(gen) {
   const state = await getState();
   const profile = findProfile(state, state.selectedId);
@@ -231,38 +300,19 @@ async function connectTask(gen) {
   const wasConnected = Boolean(state.connected);
   const wasId = state.connectedId;
   const switching = wasConnected && profile.id !== wasId;
-  resetAuthFailures();
+  const previous = switching ? findProfile(state, wasId) : null;
 
   await chrome.storage.local.set({
     connecting: true,
     degraded: false,
-    needsLogin: false,
     webrtcOk: true,
     errorCode: "",
     lastError: "",
   });
   await refreshBadge();
 
+  pendingAuthProfile = profile;
   try {
-    let registered = false;
-    if (wasConnected && !switching) {
-      // Same-profile reconnect: the proxy stays in place the whole time
-      // (fail-closed, no leak window) — register through the tunnel.
-      registered = await registerSession(profile, "http");
-    } else {
-      // Fresh connect or gateway switch: register over end-to-end TLS to
-      // the intended bridge. When switching, the current proxy merely
-      // carries the opaque TLS tunnel and never sees the bearer token.
-      if (!wasConnected && (await proxyIsOurs())) {
-        try {
-          await chrome.proxy.settings.clear({ scope: "regular" });
-        } catch (error) {
-          // Not our setting after all; registration still attempts.
-        }
-      }
-      registered = await registerSession(profile, "https");
-    }
-
     await setProxy(profile);
     const applied = await proxyMatches(profile);
     if (!applied) {
@@ -276,17 +326,7 @@ async function connectTask(gen) {
       connectedId: profile.id,
     });
 
-    let webrtcOk = true;
-    try {
-      await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
-      const current = await chrome.privacy.network.webRTCIPHandlingPolicy.get({});
-      webrtcOk =
-        current.levelOfControl === "controlled_by_this_extension" &&
-        current.value === WEBRTC_POLICY;
-    } catch (error) {
-      webrtcOk = false;
-    }
-
+    const webrtcOk = await verifyWebRTC();
     await chrome.alarms.create(RECOVER_ALARM, {
       periodInMinutes: RECOVER_PERIOD_MINUTES,
     });
@@ -296,32 +336,36 @@ async function connectTask(gen) {
     await chrome.storage.local.set({
       connecting: false,
       degraded: !probe.ok,
-      needsLogin: !registered,
       webrtcOk,
       errorCode: probe.code || "",
-      lastError: !probe.ok && !registered && probe.code === "auth"
-        ? GUIDANCE.auth
-        : probe.ok
-          ? ""
-          : probe.text,
+      lastError: probe.ok ? "" : probe.text,
     });
     await refreshBadge();
   } catch (error) {
     if (gen !== generation) return;
-    const applied = await proxyMatches(profile);
+    // Reconcile with what Chrome is ACTUALLY using right now.
+    const appliedNow = await proxyMatches(profile);
+    const oldStillApplied = Boolean(previous && (await proxyMatches(previous)));
+    const actuallyConnected = appliedNow || oldStillApplied;
     await chrome.storage.local.set({
       connecting: false,
-      connected: applied,
-      connectedId: applied ? profile.id : wasId,
-      degraded: applied,
+      connected: actuallyConnected,
+      connectedId: appliedNow
+        ? profile.id
+        : oldStillApplied
+          ? wasId
+          : wasId,
+      degraded: actuallyConnected,
       webrtcOk: false,
-      errorCode: applied ? "tunnel" : "proxy",
-      lastError: applied
+      errorCode: appliedNow ? "tunnel" : "proxy",
+      lastError: appliedNow
         ? GUIDANCE.tunnel
         : `${GUIDANCE.proxy} (${String((error && error.message) || error)})`,
     });
     await refreshBadge();
     throw error;
+  } finally {
+    pendingAuthProfile = null;
   }
 }
 
@@ -343,7 +387,6 @@ async function disconnectTask() {
     connecting: false,
     connectedId: null,
     degraded: false,
-    needsLogin: false,
     webrtcOk: true,
     errorCode: "",
     lastError: "",
@@ -352,29 +395,39 @@ async function disconnectTask() {
 }
 
 // Periodic verification + self-heal. Uses connectedId (never the selection)
-// and never touches the proxy.
+// and never touches the proxy. Revalidates proxy ownership and the WebRTC
+// guard alongside the end-to-end probe.
 async function recoverTask(gen) {
   const state = await getState();
   const profile = findProfile(state, state.connectedId);
   if (!state.connected || !profile) return;
-  const registered = await registerSession(profile, "http");
+
+  if (!(await proxyMatches(profile))) {
+    if (gen !== generation) return;
+    await chrome.storage.local.set({
+      degraded: true,
+      webrtcOk: false,
+      errorCode: "proxy",
+      lastError: GUIDANCE.proxy,
+    });
+    await refreshBadge();
+    return;
+  }
+
+  const webrtcOk = await verifyWebRTC();
   const probe = await healthCheck(profile);
   if (gen !== generation) return;
   await chrome.storage.local.set({
     degraded: !probe.ok,
-    needsLogin: !registered,
+    webrtcOk,
     errorCode: probe.code || "",
-    lastError: !probe.ok && !registered && probe.code === "auth"
-      ? GUIDANCE.auth
-      : probe.ok
-        ? ""
-        : probe.text,
+    lastError: probe.ok ? "" : probe.text,
   });
   await refreshBadge();
 }
 
-// Serialized profile operations (review: selection/import/removal must not
-// race connection and recovery tasks).
+// Serialized profile operations (selection/import/removal must not race
+// connection and recovery tasks).
 async function selectProfileTask(gen, id) {
   const state = await getState();
   if (id !== null && !findProfile(state, id)) throw new Error("Unknown profile.");
@@ -383,7 +436,14 @@ async function selectProfileTask(gen, id) {
 
 async function importProfileTask(gen, profile) {
   const state = await getState();
-  const rest = (state.profiles || []).filter((p) => p.id !== profile.id);
+  // Re-importing the CONNECTED profile (e.g. a rotated token) replaces the
+  // credential a live proxy depends on: disconnect first, then import, so
+  // the stored configuration can never diverge from the applied one.
+  if (state.connected && profile.id === state.connectedId) {
+    await disconnectTask();
+  }
+  const after = await getState();
+  const rest = (after.profiles || []).filter((p) => p.id !== profile.id);
   await chrome.storage.local.set({
     profiles: [...rest, profile],
     selectedId: profile.id,
@@ -414,85 +474,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     runExclusive(recoverTask).catch(() => {});
   }
 });
-
-// Automatic proxy authentication: answer Chrome's 407 challenges with the
-// connected profile's credential, so browsing stays dialog-free even when
-// the bridge requires per-connection Basic auth (WEB_STRICT_AUTH) and no
-// IP-session fallback exists. Challenge-scoped: only PROXY challenges for
-// the connected gateway are answered — never website logins, never other
-// proxies — and repeated rejections cancel the request instead of looping.
-const AUTH_RETRY_LIMIT = 3;
-const AUTH_FAIL_WINDOW_MS = 10 * 60 * 1000;
-const authFailures = new Map(); // "host:port" -> { count, since }
-
-function recordAuthFailure(profile) {
-  const key = `${profile.host}:${profile.port}`;
-  const now = Date.now();
-  const entry = authFailures.get(key);
-  if (!entry || now - entry.since > AUTH_FAIL_WINDOW_MS) {
-    authFailures.set(key, { count: 1, since: now });
-  } else {
-    entry.count += 1;
-  }
-}
-
-function authFailureCount(profile) {
-  const key = `${profile.host}:${profile.port}`;
-  const entry = authFailures.get(key);
-  return entry && Date.now() - entry.since <= AUTH_FAIL_WINDOW_MS ? entry.count : 0;
-}
-
-function resetAuthFailures() {
-  authFailures.clear();
-}
-
-// Active browsing just challenged our proxy: re-verify promptly so a stale
-// degraded badge clears as soon as traffic flows again, not only when the
-// 5-minute alarm happens to fire. Debounced to one check per minute.
-let lastRecoverKick = 0;
-function kickRecover() {
-  const now = Date.now();
-  if (now - lastRecoverKick < 60 * 1000) return;
-  lastRecoverKick = now;
-  runExclusive(recoverTask).catch(() => {});
-}
-
-chrome.webRequest.onAuthRequired.addListener(
-  (details, callback) => {
-    (async () => {
-      if (!details || !details.isProxy) {
-        callback({}); // never answer website authentication challenges
-        return;
-      }
-      const challenger = details.challenger || {};
-      const state = await getState();
-      const profile = findProfile(state, state.connectedId);
-      if (
-        !state.connected ||
-        !profile ||
-        challenger.host !== profile.host ||
-        challenger.port !== profile.port
-      ) {
-        callback({}); // not our proxy: leave the challenge to Chrome
-        return;
-      }
-      if (authFailureCount(profile) >= AUTH_RETRY_LIMIT) {
-        callback({ cancel: true }); // stop looping on a rejected credential
-        return;
-      }
-      recordAuthFailure(profile);
-      callback({
-        authCredentials: {
-          username: profile.username,
-          password: profile.token,
-        },
-      });
-      kickRecover();
-    })().catch(() => callback({}));
-  },
-  { urls: ["<all_urls>"] },
-  ["asyncBlocking"]
-);
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
@@ -530,40 +511,39 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 // Chrome restart: the persisted proxy setting survives; re-arm the guard
-// and the alarm, then verify once.
-chrome.runtime.onStartup.addListener(async () => {
-  const { connected, connectedId, profiles } = await getState();
-  if (!connected) return;
-  const profile = findProfile({ profiles }, connectedId);
-  if (!profile) return;
-  try {
-    await setProxy(profile);
-    await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
-  } catch (error) {
-    // The persisted setting already survives; nothing else to do.
-  }
-  await chrome.alarms.create(RECOVER_ALARM, {
-    periodInMinutes: RECOVER_PERIOD_MINUTES,
-  });
-  runExclusive(recoverTask).catch(() => {});
+// and the alarm, then verify once — all serialized with other operations.
+chrome.runtime.onStartup.addListener(() => {
+  runExclusive(async (gen) => {
+    const { connected, connectedId, profiles } = await getState();
+    if (!connected) return;
+    const profile = findProfile({ profiles }, connectedId);
+    if (!profile) return;
+    try {
+      await setProxy(profile);
+      await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
+    } catch (error) {
+      // The persisted setting already survives; nothing else to do.
+    }
+    await chrome.alarms.create(RECOVER_ALARM, {
+      periodInMinutes: RECOVER_PERIOD_MINUTES,
+    });
+    await recoverTask(gen);
+  }).catch(() => {});
 });
 
 chrome.runtime.onInstalled.addListener(refreshBadge);
 
-// Fail-closed bookkeeping: a proxy error annotates the blocked state but
-// never clears the proxy. Classification distinguishes the failure modes.
-chrome.proxy.onProxyError.addListener((details) => {
+// Fail-closed bookkeeping: an individual proxy error is noise (dead hosts
+// behind the tunnel fail the same way) and must not flip the badge by
+// itself. It triggers a debounced end-to-end verification instead — the
+// health check is the sole arbiter of the blocked state, and the proxy is
+// never cleared here.
+chrome.proxy.onProxyError.addListener(() => {
   runExclusive(async (gen) => {
     const state = await getState();
     if (!state.connected) return;
     if (gen !== generation) return;
-    const classified = classifyProxyError(details);
-    await chrome.storage.local.set({
-      degraded: true,
-      errorCode: classified.code,
-      lastError: `${classified.text} Traffic is blocked, not leaked; the extension retries every few minutes.`,
-    });
-    await refreshBadge();
+    kickRecover();
   }).catch(() => {});
 });
 
