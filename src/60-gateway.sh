@@ -2230,11 +2230,19 @@ gateway_ca_restore() {
 
 gateway_client_add() {
     require_root
-    local gateway=$1 client=$2 pki final staging backup
+    local gateway=$1 client=$2 access=${3:-openvpn} pki final staging backup
     local metadata cert_serial="" cloak_uid="" generation=1 rc=0 restart=no
 
     validate_gateway_name "$gateway"
     validate_gateway_client_name "$client"
+    case "$access" in
+        openvpn|web) ;;
+        *) die "Client access must be web or openvpn." ;;
+    esac
+    if [[ "$access" == web ]]; then
+        gateway_web_client_add "$gateway" "$client"
+        return $?
+    fi
     acquire_lock "gateway-$gateway"
     load_gateway_cfg "$gateway"
 
@@ -2306,6 +2314,7 @@ gateway_client_add() {
         cat >"$staging/client.cfg" <<CLIENT_CFG_EOF || rc=1
 CLIENT_NAME="$client"
 STATUS="active"
+ACCESS="openvpn"
 CERT_SERIAL="$cert_serial"
 CREATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 GENERATION="$generation"
@@ -2383,7 +2392,14 @@ gateway_client_load() {
     CLOAK_UID=${CLOAK_UID:-}
     FIXED_IP=${FIXED_IP:-}
     ROUTE_MODE=${ROUTE_MODE:-full}
+    ACCESS=${ACCESS:-openvpn}
+    WEB_PORT=${WEB_PORT:-}
+    WEB_TOKEN=${WEB_TOKEN:-}
     case "$ROUTE_MODE" in full|split) ;; *) die "Invalid route mode in $file." ;; esac
+    case "$ACCESS" in
+        openvpn|web) ;;
+        *) die "Invalid client access in $file." ;;
+    esac
     [[ "${CLIENT_NAME:-}" == "$client" ]] ||
         die "CLIENT_NAME mismatch in $file."
 }
@@ -2564,14 +2580,22 @@ gateway_client_export() {
     local tmp owner group
     validate_gateway_name "$gateway"
     validate_gateway_client_name "$client"
-    case "$format" in ovpn|nnslink) ;; *) die "Unsupported export format '$format'." ;; esac
+    case "$format" in ovpn|nnslink|nnsweb) ;; *) die "Unsupported export format '$format'." ;; esac
     case "$compat" in modern|embedded) ;; *) die "Unsupported export compatibility '$compat'." ;; esac
     acquire_lock "gateway-$gateway" shared
     load_gateway_cfg "$gateway"
-    [[ "${GATEWAY_BACKEND:-openvpn}" != amneziawg ]] || die "Use: nns-app export awg $gateway --client $client --output client.conf"
+    [[ "${GATEWAY_BACKEND:-openvpn}" != amneziawg || "$format" == nnsweb ]] ||
+        die "Use: nns-app export awg $gateway --client $client --output client.conf"
     gateway_client_load "$gateway" "$client"
     [[ "${STATUS:-}" == active ]] ||
         die "Client '$client' is revoked and cannot be exported."
+    if [[ "$format" == nnsweb ]]; then
+        [[ "${ACCESS:-openvpn}" == web ]] ||
+            die "Client '$client' is not a web client; use --format ovpn or nnslink."
+    else
+        [[ "${ACCESS:-openvpn}" != web ]] ||
+            die "Web client '$client' requires --format nnsweb."
+    fi
     [[ -n "$output" ]] || die "--output is required."
 
     if [[ "$output" != - ]]; then
@@ -2597,12 +2621,27 @@ gateway_client_export() {
             fi
         fi
         rm -f "$tmp"
-    else
+    elif [[ "$format" == nnslink ]]; then
         if [[ "$output" == - ]]; then
             gateway_write_nnslink_bundle "$gateway" "$client" -
         else
             tmp=$(mktemp)
             gateway_write_nnslink_bundle "$gateway" "$client" "$tmp"
+            owner=${SUDO_USER:-root}
+            if [[ "$owner" != root ]] && id "$owner" >/dev/null 2>&1; then
+                group=$(id -gn "$owner")
+                install -o "$owner" -g "$group" -m 0600 "$tmp" "$output"
+            else
+                install -o root -g root -m 0600 "$tmp" "$output"
+            fi
+            rm -f "$tmp"
+        fi
+    else
+        if [[ "$output" == - ]]; then
+            gateway_web_client_export "$gateway" "$client" -
+        else
+            tmp=$(mktemp)
+            gateway_web_client_export "$gateway" "$client" "$tmp"
             owner=${SUDO_USER:-root}
             if [[ "$owner" != root ]] && id "$owner" >/dev/null 2>&1; then
                 group=$(id -gn "$owner")
@@ -2634,6 +2673,11 @@ gateway_client_revoke() {
     [[ "${STATUS:-}" == active ]] ||
         die "Client '$client' is already revoked."
 
+    if [[ "${ACCESS:-openvpn}" == web ]]; then
+        release_lock "gateway-$gateway"
+        gateway_web_client_revoke "$gateway" "$client"
+        return $?
+    fi
     if [[ "${GATEWAY_BACKEND:-openvpn}" == amneziawg ]]; then
         release_lock "gateway-$gateway"
         awg_server_client_revoke "$gateway" "$client"
@@ -2742,7 +2786,7 @@ gateway_client_current_ip() {
 
 gateway_client_list() {
     require_root
-    local gateway=$1 dir client status serial fixed route_mode current cn real ip rx tx since
+    local gateway=$1 dir client status access serial fixed route_mode current cn real ip rx tx since
     declare -A live_ips=()
     validate_gateway_name "$gateway"
     acquire_lock "gateway-$gateway" shared
@@ -2751,8 +2795,8 @@ gateway_client_list() {
         [[ -n "$cn" && -n "$ip" && "$ip" != - ]] || continue
         live_ips["$cn"]=${ip%%,*}
     done < <(gateway_client_live_records "$gateway")
-    printf '%-24s %-10s %-16s %-10s %-20s %s\n' "Client" "Status" "Fixed IP" "Route" "Serial" "IP"
-    printf '%-24s %-10s %-16s %-10s %-20s %s\n' "------------------------" "----------" "----------------" "----------" "--------------------" "----------------"
+    printf '%-24s %-10s %-9s %-16s %-10s %-20s %s\n' "Client" "Status" "Access" "Fixed IP" "Route" "Serial" "IP"
+    printf '%-24s %-10s %-9s %-16s %-10s %-20s %s\n' "------------------------" "----------" "---------" "----------------" "----------" "--------------------" "----------------"
     local found=0
     shopt -s nullglob
     for dir in "$(gateway_clients_dir "$gateway")"/*; do
@@ -2761,12 +2805,13 @@ gateway_client_list() {
         gateway_client_load "$gateway" "$client"
         status=${STATUS:-unknown}
         serial=${CERT_SERIAL:--}
+        access=${ACCESS:-openvpn}
         fixed=${FIXED_IP:--}
         route_mode=${ROUTE_MODE:-full}
         current=${live_ips[$client]-}
         [[ "$status" == active ]] || { fixed=-; route_mode=-; current=''; }
-        printf '%-24s %-10s %-16s %-10s %-20s %s\n' \
-            "$client" "$status" "$fixed" "$route_mode" "$serial" "${current:--}"
+        printf '%-24s %-10s %-9s %-16s %-10s %-20s %s\n' \
+            "$client" "$status" "$access" "$fixed" "$route_mode" "$serial" "${current:--}"
         found=1
     done
     shopt -u nullglob
@@ -2780,7 +2825,7 @@ gateway_client_status() {
     require_root
     local gateway=$1 client=$2 record cn real current rx tx since connected=no
     local assigned status backend publickey='' endpoint='' handshake=0 latest='-'
-    local created revoked serial generation cloak route_mode service
+    local created revoked serial generation cloak route_mode service access bridge
     validate_gateway_name "$gateway"
     validate_gateway_client_name "$client"
     acquire_lock "gateway-$gateway" shared
@@ -2790,6 +2835,7 @@ gateway_client_status() {
     status=${STATUS:-unknown}
     assigned=${FIXED_IP:-}
     route_mode=${ROUTE_MODE:-full}
+    access=${ACCESS:-openvpn}
     created=${CREATED_AT:--}
     revoked=${REVOKED_AT:--}
     serial=${CERT_SERIAL:--}
@@ -2806,8 +2852,8 @@ gateway_client_status() {
     [[ -n "$service" ]] || service=unknown
     printf 'Client:            %s\nGateway:           %s\nBackend:           %s\n' \
         "$client" "$gateway" "$backend"
-    printf 'Status:            %s\nConnected:         %s\nGateway service:   %s\n' \
-        "$status" "$connected" "$service"
+    printf 'Access:            %s\nStatus:            %s\nConnected:         %s\nGateway service:   %s\n' \
+        "$access" "$status" "$connected" "$service"
     printf 'Current VPN IP:    %s\nAssigned VPN IP:   %s\n' \
         "${current:--}" "${assigned:--}"
     printf 'Remote address:    %s\nPublic endpoint:   %s:%s/%s\n' \
@@ -2833,8 +2879,15 @@ gateway_client_status() {
             fi
         fi
     else
-        printf 'Certificate serial: %s\n' "$serial"
-        [[ -z "$cloak" ]] || printf 'Cloak UID:         %s\n' "$cloak"
+        if [[ "$access" == web ]]; then
+            bridge=$(systemctl is-active "nns-web@${gateway}.${client}.service" 2>/dev/null || true)
+            [[ -n "$bridge" ]] || bridge=unknown
+            printf 'Web endpoint:      %s:%s/https\nBridge service:    %s\n' \
+                "${PUBLIC_HOST:-unknown}" "${WEB_PORT:--}" "$bridge"
+        else
+            printf 'Certificate serial: %s\n' "$serial"
+            [[ -z "$cloak" ]] || printf 'Cloak UID:         %s\n' "$cloak"
+        fi
     fi
     printf 'Connected since:   %s\n' "${since:--}"
     printf 'Bytes received:    %s\nBytes sent:        %s\n' "${rx:--}" "${tx:--}"

@@ -65,6 +65,28 @@ grep -Fq 'gateway create <name> --via <app> [--listen' <<<"$help"
 grep -Fq 'nns-app gateway client export' <<<"$help"
 grep -Fq 'nns-app client export <app_name> <client_name>' <<<"$help"
 grep -Fq 'nns-app client remove <app_name> <client_name>' <<<"$help"
+grep -Fq 'nns-app gateway web start' <<<"$help"
+grep -Fq 'nns-app gateway web status' <<<"$help"
+grep -Fq 'gateway client add    <gateway_name> <client_name> [--access web|openvpn]' <<<"$help" || {
+    echo 'help does not document web client access' >&2
+    exit 1
+}
+grep -Fq -- '--format ovpn|nnslink|nnsweb' <<<"$help" || {
+    echo 'help does not document the nnsweb export format' >&2
+    exit 1
+}
+grep -Fq 'gateway_web_client_add' "$INSTALLER" || {
+    echo 'web client implementation missing from the installer' >&2
+    exit 1
+}
+grep -Fq '_web-proxy' "$INSTALLER" || {
+    echo 'web bridge entry point missing from the installer' >&2
+    exit 1
+}
+grep -Fq 'nns-web@' "$INSTALLER" || {
+    echo 'web bridge unit template missing from the installer' >&2
+    exit 1
+}
 grep -Fq 'nns-app remote connect' <<<"$help"
 grep -Fq 'nns-app link import' <<<"$help"
 grep -Fq -- '--backend inherit' <<<"$help"

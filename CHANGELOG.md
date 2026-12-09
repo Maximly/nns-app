@@ -2,6 +2,34 @@
 
 Highlights are grouped by major release series. Individual patch and minor releases are intentionally omitted.
 
+## 2.4 — Browser (web) gateway clients (2026)
+
+- Added a third gateway client access kind: `nns-app gateway client add
+  <gateway> <client> --access web` provisions a browser client with no
+  OpenVPN certificate — a per-client token and dedicated bridge port
+  (45000+) instead. The gateway runs a per-client HTTPS CONNECT bridge
+  (`nns-web@<gateway>.<client>.service`) with Basic token authentication
+  and TLS terminated by a gateway-scoped certificate (self-signed by
+  default; replace `web/web.crt` + `web.key` with a publicly trusted pair
+  for browsers).
+- `gateway client export … --format nnsweb` (the default for web clients)
+  writes an `.nnsweb` JSON bundle: endpoint, token, generation and the
+  bridge certificate for pinning. Format and access kind are validated in
+  both directions — web clients cannot export `.ovpn`/`.nnslink`, and
+  tunnel clients cannot export `.nnsweb`.
+- Web bridge egress honors the gateway's exit: host uplink for host-exit
+  gateways; for VPN-backed (`--via`) gateways the bridge marks its sockets
+  (`SO_MARK`) and reuses the gateway policy-routing table, with the
+  upstream namespace accepting and NATing only marked traffic. Bridge
+  teardown removes its rules, chains and firewall opening; a dead bridge
+  fails closed rather than leaking around the VPN.
+- `gateway web start|stop|status <gateway> <client>` manages the bridge;
+  `client list`/`client status` show the access kind, web endpoint and
+  bridge service state. `rotate` replaces the token and restarts the
+  bridge; `revoke` stops the bridge and invalidates the token.
+- Web clients work on OpenVPN and AmneziaWG gateways alike; the browser
+  half is platform-independent, so Linux and macOS clients are identical.
+
 ## 2.2 — AnyConnect / OpenConnect backend (2026)
 
 - Added a generic OpenConnect VPN backend on Linux: Cisco AnyConnect is the

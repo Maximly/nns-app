@@ -10,7 +10,7 @@ is available: a managed kernel `utun`, interface-scoped route and an opt-in C
 socket interposer. The macOS backend is **not a network namespace or a security
 sandbox**.
 
-**Current release:** 2.3.99 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
+**Current release:** 2.4.105 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
 
 ## Contents
 
@@ -32,6 +32,7 @@ sandbox**.
   - [Cloak transport](#cloak-transport)
   - [AmneziaWG server](#amneziawg-server)
   - [Client management](#client-management)
+  - [Browser (web) clients](#browser-web-clients)
 - [Operate and troubleshoot](#operate-and-troubleshoot)
 - [Backup and restore](#backup-and-restore)
 - [Security and limitations](#security-and-limitations)
@@ -66,6 +67,7 @@ The macOS backend is a separate implementation, not a fork of Linux modules.
 | `myloc` | Supported | Supported for host or app egress via `ip-api.com` (HTTPS fallback `ipwho.is`); app probe requires Internet via the tunnel |
 | VPN chaining, inherited networks, `set-via` | Supported | Not implemented |
 | Managed OpenVPN/AWG servers and gateways | Supported | Not implemented |
+| Browser (web) gateway clients | Supported (per-client HTTPS bridge) | Not implemented |
 | Remote exit, `.nnslink`, clients, export/revoke | Supported | Not implemented |
 | Backup/restore, repair, watchdog, timers | Supported | Not implemented; macOS has limited `recover` cleanup command |
 | Kill switch / network leak prevention | Namespace-based policy enforcement | **Not guaranteed**: SIP tools without a bind option and child processes can bypass the launcher |
@@ -700,6 +702,36 @@ remain on client machines but revoked credentials cannot authenticate.
 
 **Destructive action:** `nns-app remove <server>` permanently removes server
 CA/private keys and managed client records. Back up before removing it.
+
+### Browser (web) clients
+
+A **web client** is a gateway client for a browser instead of a VPN peer. It
+never connects to the OpenVPN/AmneziaWG server and holds no certificate: the
+gateway runs a per-client HTTPS CONNECT bridge, the browser authenticates
+with a per-client token, and the bridge egresses through the gateway's own
+exit (host uplink, or the gateway's `--via` VPN for VPN-backed gateways).
+
+```bash
+sudo nns-app gateway client add relay-gateway laptop --access web
+sudo nns-app gateway client export relay-gateway laptop \
+  --format nnsweb --output ~/laptop.nnsweb
+sudo nns-app gateway web start relay-gateway laptop
+```
+
+The exported `.nnsweb` bundle carries the bridge endpoint, the client token
+and the bridge certificate; a browser extension imports it and steers browser
+traffic at the bridge via `chrome.proxy` (HTTPS proxy, WebRTC leak guard).
+Traffic scope is the browser only — other applications are not affected, and
+the bridge terminates TLS at the gateway, so the gateway is a trust boundary:
+keep it yours. Rotation replaces the token and bumps the generation;
+`revoke`/`remove` stop the bridge and invalidate the token.
+
+The bridge listens on a per-client port (45000+) opened in the host firewall
+while it runs. Its certificate is generated self-signed per gateway; browsers
+will reject it until you install a publicly trusted pair (for example Let's
+Encrypt) at `/etc/nns-app/gateways/<gateway>/web/web.crt` + `web.key` and
+restart the bridge. The bundle pins the certificate, so non-browser clients
+can verify it even when self-signed.
 
 ## Operate and troubleshoot
 

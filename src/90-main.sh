@@ -204,7 +204,7 @@ managed_app_run() {
 managed_client_export() {
     local app=$1 client=$2 output=$3 format=${4:-auto}
     local fixed_ip=${5:-off} route_mode=${6:-keep} compat=${7:-modern}
-    local backend transport cdir sidecar
+    local backend transport cdir sidecar client_access=openvpn
     require_root
     validate_gateway_name "$app"
     validate_gateway_client_name "$client"
@@ -213,9 +213,16 @@ managed_client_export() {
     load_gateway_cfg "$app"
     backend=${GATEWAY_BACKEND:-openvpn}
     transport=${TRANSPORT:-direct}
-    case "$format" in auto|ovpn|awg|nnslink) ;; *) die "Unsupported client export format '$format'." ;; esac
+    case "$format" in auto|ovpn|awg|nnslink|nnsweb) ;; *) die "Unsupported client export format '$format'." ;; esac
+    cdir=$(gateway_client_dir "$app" "$client")
+    if [[ -f "$cdir/client.cfg" ]]; then
+        gateway_client_load "$app" "$client"
+        client_access=${ACCESS:-openvpn}
+    fi
     if [[ "$format" == auto ]]; then
-        if [[ "$backend" == amneziawg ]]; then
+        if [[ "$client_access" == web ]]; then
+            format=nnsweb
+        elif [[ "$backend" == amneziawg ]]; then
             format=awg
         elif [[ "$transport" == direct || "$transport" == cloak ]]; then
             format=ovpn
@@ -232,12 +239,22 @@ managed_client_export() {
                 die "Transport '$transport' requires --format nnslink."
             ;;
         openvpn:nnslink) ;;
+        openvpn:nnsweb|amneziawg:nnsweb) ;;
         *) die "Format '$format' is incompatible with server '$app' ($backend)." ;;
     esac
+    if [[ "$format" == nnsweb ]]; then
+        [[ "$client_access" == web ]] ||
+            die "Client '$client' is not a web client; create one with --access web."
+        [[ "$fixed_ip" == off && "$route_mode" == keep && "$compat" == modern ]] ||
+            die "--fixed-ip, --split-tunnel/--full-tunnel and --embedded are not valid for web clients."
+    else
+        [[ "$client_access" != web ]] ||
+            die "Web client '$client' requires --format nnsweb."
+    fi
     [[ "$route_mode" == keep || "$route_mode" == full || "$route_mode" == split ]] ||
         die "Invalid tunnel route mode '$route_mode'."
     [[ -n "$output" ]] || die "--output is required."
-    if [[ "$backend" == amneziawg ]]; then
+    if [[ "$backend" == amneziawg && "$format" == awg ]]; then
         [[ "$output" != - ]] || die "AmneziaWG private profiles require a file output."
     fi
     if [[ "$transport" == cloak && "$format" == ovpn ]]; then
@@ -254,8 +271,11 @@ managed_client_export() {
             [[ ! -e "$sidecar" && ! -L "$sidecar" ]] || die "Output already exists: $sidecar"
         fi
     fi
-    cdir=$(gateway_client_dir "$app" "$client")
-    if [[ "$backend" == amneziawg ]]; then
+    if [[ "$format" == nnsweb ]]; then
+        [[ -e "$cdir" ]] ||
+            die "Web client '$client' does not exist; create it with --access web."
+        gateway_client_export "$app" "$client" "$output" nnsweb
+    elif [[ "$backend" == amneziawg ]]; then
         awg_server_client_export "$app" "$client" "$output" "$route_mode"
     elif [[ "$format" == ovpn ]]; then
         server_export_ovpn "$app" "$client" "$output" - auto "$compat" "$fixed_ip" "$route_mode"
@@ -290,10 +310,16 @@ managed_client_remove() {
     backend=${GATEWAY_BACKEND:-openvpn}
     gateway_client_load "$app" "$client"
     state=${STATUS:-}
+    access=${ACCESS:-openvpn}
     release_lock "gateway-$app"
     [[ "$state" == active || "$state" == revoked ]] ||
         die "Cannot remove client '$client': unknown status '$state'."
-    if [[ "$backend" == amneziawg ]]; then
+    if [[ "$access" == web ]]; then
+        # Web clients have no VPN peer: revocation stops the bridge only.
+        if [[ "$state" == active ]]; then
+            gateway_client_revoke "$app" "$client" || return 1
+        fi
+    elif [[ "$backend" == amneziawg ]]; then
         # Retry the live peer synchronization even for an already-revoked
         # record: the previous syncconf might have failed after updating its
         # metadata, leaving the old peer authorized in the running interface.
@@ -316,7 +342,9 @@ managed_client_remove() {
     # Only the validated, root-controlled client directory is removed. Never
     # remove gateway CA/CRL material or any other client record.
     rm -rf -- "$dir" || { release_lock "gateway-$app"; die "Failed deleting client '$client'."; }
-    if [[ "$backend" == amneziawg ]]; then
+    if [[ "$access" == web ]]; then
+        : # no VPN server configuration regenerates for web clients
+    elif [[ "$backend" == amneziawg ]]; then
         awg_server_write_config "$app" || { release_lock "gateway-$app"; die "Failed regenerating AmneziaWG peer configuration."; }
     else
         gateway_write_server_config "$app" || { release_lock "gateway-$app"; die "Failed rebuilding OpenVPN client configuration."; }
@@ -427,6 +455,24 @@ main() {
             require_root
             [[ $# -eq 2 ]] || die "_gateway-down requires gateway_name."
             gateway_down "$2"
+            exit
+            ;;
+        _web-up)
+            require_root
+            [[ $# -eq 2 ]] || die "_web-up requires gateway.client."
+            web_up_exec "$2"
+            exit
+            ;;
+        _web-proxy)
+            require_root
+            [[ $# -eq 2 ]] || die "_web-proxy requires gateway.client."
+            web_proxy_exec "$2"
+            exit
+            ;;
+        _web-down)
+            require_root
+            [[ $# -eq 2 ]] || die "_web-down requires gateway.client."
+            web_down_exec "$2"
             exit
             ;;
         _gateway-tun-up)
@@ -840,7 +886,7 @@ main() {
             (( $# >= 3 )) || die "Usage: nns-app client <export|remove|add|list|revoke> <app> [client] ..."
             case "$2" in
                 export)
-                    (( $# >= 5 )) || die "Usage: nns-app client export <app> <client> --output <file> [--format ovpn|awg|nnslink] [--embedded] [--full-tunnel|--split-tunnel] [--fixed-ip]"
+                    (( $# >= 5 )) || die "Usage: nns-app client export <app> <client> --output <file> [--format ovpn|awg|nnslink|nnsweb] [--embedded] [--full-tunnel|--split-tunnel] [--fixed-ip]"
                     local app=$3 name=$4 output="" format=auto fixed=off route=keep compat=modern
                     shift 4
                     while (( $# > 0 )); do
@@ -850,7 +896,7 @@ main() {
                                 output=$2; shift 2 ;;
                             --output=*) output=${1#--output=}; shift ;;
                             --format)
-                                (( $# >= 2 )) || die "--format requires ovpn, awg or nnslink."
+                                (( $# >= 2 )) || die "--format requires ovpn, awg, nnslink or nnsweb."
                                 format=$2; shift 2 ;;
                             --format=*) format=${1#--format=}; shift ;;
                             --fixed-ip) fixed=on; shift ;;
@@ -868,18 +914,28 @@ main() {
                     managed_client_remove "$3" "$4"
                     ;;
                 add)
-                    [[ $# -eq 4 || ( $# -eq 5 && "$5" == --fixed-ip ) ]] ||
-                        die "Usage: nns-app client add <app> <client> [--fixed-ip]"
-                    gateway_client_add "$3" "$4"
-                    [[ $# -ne 5 ]] || gateway_client_fixed_ip "$3" "$4" on
+                    (( $# >= 4 )) || die "Usage: nns-app client add <app> <client> [--access web|openvpn] [--fixed-ip]"
+                    local add_app=$3 add_client=$4 add_access=openvpn add_fixed=off
+                    shift 4
+                    while (( $# > 0 )); do
+                        case "$1" in
+                            --access)
+                                (( $# >= 2 )) || die "--access requires web or openvpn."
+                                add_access=$2; shift 2 ;;
+                            --access=*) add_access=${1#--access=}; shift ;;
+                            --fixed-ip) add_fixed=on; shift ;;
+                            *) die "Unknown client add option '$1'." ;;
+                        esac
+                    done
+                    case "$add_access" in openvpn|web) ;; *) die "Client access must be web or openvpn." ;; esac
+                    [[ "$add_fixed" == off || "$add_access" != web ]] ||
+                        die "--fixed-ip is not valid for web clients."
+                    gateway_client_add "$add_app" "$add_client" "$add_access"
+                    [[ "$add_fixed" == off ]] || gateway_client_fixed_ip "$add_app" "$add_client" on
                     ;;
                 revoke)
                     [[ $# -eq 4 ]] || die "Usage: nns-app client revoke <app> <client>"
-                    if [[ "$(gateway_cfg_value "$3" GATEWAY_BACKEND)" == amneziawg ]]; then
-                        awg_server_client_revoke "$3" "$4"
-                    else
-                        gateway_client_revoke "$3" "$4"
-                    fi
+                    gateway_client_revoke "$3" "$4"
                     ;;
                 list)
                     [[ $# -eq 3 ]] || die "Usage: nns-app client list <app>"
@@ -1024,7 +1080,7 @@ main() {
             fi
             ;;
         gateway)
-            (( $# >= 2 )) || die "Usage: nns-app gateway <create|start|stop|status|list|remove|client|client-to-client> ..."
+            (( $# >= 2 )) || die "Usage: nns-app gateway <create|start|stop|status|list|remove|client|web|client-to-client> ..."
             case "$2" in
                 create)
                     (( $# >= 3 )) ||
@@ -1125,10 +1181,25 @@ main() {
                         die "Usage: nns-app gateway client <add|list|export|rotate|revoke> ..."
                     case "$3" in
                         add)
-                            [[ $# -eq 5 || ( $# -eq 6 && "$6" == --fixed-ip ) ]] ||
-                                die "Usage: nns-app gateway client add <gateway_name> <client_name> [--fixed-ip]"
-                            gateway_client_add "$4" "$5"
-                            [[ $# -ne 6 ]] || gateway_client_fixed_ip "$4" "$5" on
+                            (( $# >= 5 )) ||
+                                die "Usage: nns-app gateway client add <gateway_name> <client_name> [--access web|openvpn] [--fixed-ip]"
+                            local add_gateway=$4 add_client=$5 add_access=openvpn add_fixed=off
+                            shift 5
+                            while (( $# > 0 )); do
+                                case "$1" in
+                                    --access)
+                                        (( $# >= 2 )) || die "--access requires web or openvpn."
+                                        add_access=$2; shift 2 ;;
+                                    --access=*) add_access=${1#--access=}; shift ;;
+                                    --fixed-ip) add_fixed=on; shift ;;
+                                    *) die "Unknown gateway client add option '$1'." ;;
+                                esac
+                            done
+                            case "$add_access" in openvpn|web) ;; *) die "Client access must be web or openvpn." ;; esac
+                            [[ "$add_fixed" == off || "$add_access" != web ]] ||
+                                die "--fixed-ip is not valid for web clients."
+                            gateway_client_add "$add_gateway" "$add_client" "$add_access"
+                            [[ "$add_fixed" == off ]] || gateway_client_fixed_ip "$add_gateway" "$add_client" on
                             ;;
                         fixed-ip)
                             (( $# >= 5 && $# <= 6 )) ||
@@ -1152,7 +1223,7 @@ main() {
                         export)
                             (( $# >= 6 )) ||
                                 die "Usage: nns-app gateway client export <gateway_name> <client_name> --output <file.ovpn>"
-                            local export_gateway=$4 export_client=$5 export_output="" export_format="ovpn" export_static="off" export_route_mode="keep" export_compat="modern"
+                            local export_gateway=$4 export_client=$5 export_output="" export_format="auto" export_static="off" export_route_mode="keep" export_compat="modern"
                             shift 5
                             while (( $# > 0 )); do
                                 case "$1" in
@@ -1162,7 +1233,7 @@ main() {
                                     --output=*)
                                         export_output=${1#--output=}; shift ;;
                                     --format)
-                                        (( $# >= 2 )) || die "--format requires ovpn or nnslink."
+                                        (( $# >= 2 )) || die "--format requires ovpn, nnslink or nnsweb."
                                         export_format=$2; shift 2 ;;
                                     --format=*)
                                         export_format=${1#--format=}; shift ;;
@@ -1199,6 +1270,30 @@ main() {
                             ;;
                         *)
                             die "Unknown gateway client command '$3'."
+                            ;;
+                    esac
+                    ;;
+                web)
+                    (( $# >= 4 )) ||
+                        die "Usage: nns-app gateway web <start|stop|status> <gateway_name> <client_name>"
+                    case "$3" in
+                        start)
+                            [[ $# -eq 5 ]] ||
+                                die "Usage: nns-app gateway web start <gateway_name> <client_name>"
+                            gateway_web_client_start "$4" "$5"
+                            ;;
+                        stop)
+                            [[ $# -eq 5 ]] ||
+                                die "Usage: nns-app gateway web stop <gateway_name> <client_name>"
+                            gateway_web_client_stop "$4" "$5"
+                            ;;
+                        status)
+                            [[ $# -eq 5 ]] ||
+                                die "Usage: nns-app gateway web status <gateway_name> <client_name>"
+                            gateway_web_client_status "$4" "$5"
+                            ;;
+                        *)
+                            die "Unknown gateway web command '$3'."
                             ;;
                     esac
                     ;;

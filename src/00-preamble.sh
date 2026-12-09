@@ -107,6 +107,7 @@ readonly RUN_DIR="/run/nns-app"
 readonly NETNS_UNIT="/etc/systemd/system/nns-netns@.service"
 readonly VPN_UNIT="/etc/systemd/system/nns-openvpn@.service"
 readonly GATEWAY_UNIT="/etc/systemd/system/nns-gateway@.service"
+readonly WEB_UNIT="/etc/systemd/system/nns-web@.service"
 readonly ONLINE_UNIT="/etc/systemd/system/nns-online@.service"
 readonly DNS_PROXY_UNIT="/etc/systemd/system/nns-dns@.service"
 readonly WATCHDOG_SERVICE="/etc/systemd/system/nns-watchdog@.service"
@@ -247,6 +248,7 @@ reset_gateway_cfg_vars() {
 reset_gateway_client_vars() {
     CLIENT_NAME="" STATUS="" CERT_SERIAL="" CREATED_AT="" REVOKED_AT=""
     GENERATION="" CLOAK_UID="" FIXED_IP="" ROUTE_MODE="full"
+    ACCESS="openvpn" WEB_PORT="" WEB_TOKEN=""
 }
 
 required_binary() {
@@ -356,10 +358,10 @@ Usage:
   nns-app fixed-ip <server_name> <client_name> [on|off]
   nns-app route-mode <server_name> <client_name> [split|full]
   nns-app client export <app_name> <client_name> --output <file>
-                  [--format ovpn|awg|nnslink] [--fixed-ip]
+                  [--format ovpn|awg|nnslink|nnsweb] [--fixed-ip]
                   [--split-tunnel|--full-tunnel]
   nns-app client remove <app_name> <client_name>
-  nns-app client add <app_name> <client_name> [--fixed-ip]
+  nns-app client add <app_name> <client_name> [--access web|openvpn] [--fixed-ip]
   nns-app client revoke <app_name> <client_name>
   nns-app client list <app_name>
   nns-app client status <gateway_name> <client_name>
@@ -389,17 +391,20 @@ Usage:
   nns-app gateway status <gateway_name>
   nns-app gateway list
   nns-app gateway remove <gateway_name>
-  nns-app gateway client add    <gateway_name> <client_name> [--fixed-ip]
+  nns-app gateway client add    <gateway_name> <client_name> [--access web|openvpn] [--fixed-ip]
   nns-app gateway client fixed-ip <gateway_name> <client_name> [on|off]
   nns-app gateway client route-mode <gateway_name> <client_name> [split|full]
   nns-app gateway client list   <gateway_name>
   nns-app gateway client status <gateway_name> <client_name>
   nns-app gateway client export <gateway_name> <client_name>
                   [--fixed-ip] [--split-tunnel|--full-tunnel]
-                  [--format ovpn|nnslink] --output <file|->
+                  [--format ovpn|nnslink|nnsweb] --output <file|->
   nns-app gateway client rotate <gateway_name> <client_name>
   nns-app gateway client revoke <gateway_name> <client_name>
   nns-app gateway client remove <gateway_name> <client_name>
+  nns-app gateway web start  <gateway_name> <client_name>
+  nns-app gateway web stop   <gateway_name> <client_name>
+  nns-app gateway web status <gateway_name> <client_name>
 
   nns-app link import <app_name> <bundle.nnslink>
   nns-app remote add <alias> --ssh <user@host> [--port <port>] [--identity <file>]

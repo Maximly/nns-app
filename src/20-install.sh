@@ -438,14 +438,35 @@ Unit=nns-gateway-crl-refresh@%i.service
 WantedBy=timers.target
 CRL_TIMER_EOF
 
+    cat >"$WEB_UNIT" <<'WEB_UNIT_EOF'
+[Unit]
+Description=NNS web (browser) client bridge %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/nns_app.sh _web-up %i
+ExecStart=/usr/local/sbin/nns_app.sh _web-proxy %i
+ExecStopPost=/usr/local/sbin/nns_app.sh _web-down %i
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStartSec=30s
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=multi-user.target
+WEB_UNIT_EOF
+
     chmod 0644 "$NETNS_UNIT" "$VPN_UNIT" "$ONLINE_UNIT" "$DNS_PROXY_UNIT" \
         "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$MTU_SERVICE" "$MTU_TIMER" "$GATEWAY_UNIT" \
-        "$GATEWAY_CRL_SERVICE" "$GATEWAY_CRL_TIMER"
+        "$GATEWAY_CRL_SERVICE" "$GATEWAY_CRL_TIMER" "$WEB_UNIT"
     restore_selinux_contexts \
         "$ENGINE_PATH" "$USER_PATH" "$GIT_VIA_PATH" \
         "$NETNS_UNIT" "$VPN_UNIT" "$ONLINE_UNIT" "$DNS_PROXY_UNIT" \
         "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$MTU_SERVICE" "$MTU_TIMER" "$GATEWAY_UNIT" \
-        "$GATEWAY_CRL_SERVICE" "$GATEWAY_CRL_TIMER"
+        "$GATEWAY_CRL_SERVICE" "$GATEWAY_CRL_TIMER" "$WEB_UNIT"
     systemctl daemon-reload
 }
 
