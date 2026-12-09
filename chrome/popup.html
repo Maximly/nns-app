@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {
+      width: 330px;
+      font: 13px/1.45 system-ui, -apple-system, sans-serif;
+      margin: 0;
+      padding: 14px;
+      color: #202124;
+    }
+    h1 {
+      font-size: 15px;
+      margin: 0 0 10px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #dadce0;
+      display: inline-block;
+    }
+    .dot.on { background: #1a73e8; }
+    .row { margin: 8px 0; }
+    label { display: block; margin-bottom: 2px; color: #5f6368; }
+    select, button { font: inherit; }
+    select { width: 100%; padding: 4px; }
+    button { padding: 6px 10px; margin: 0 6px 0 0; cursor: pointer; }
+    #status {
+      color: #5f6368;
+      min-height: 2.7em;
+      white-space: pre-wrap;
+      margin: 8px 0;
+    }
+    details { margin-top: 12px; }
+    summary { cursor: pointer; color: #1a73e8; }
+    .small { font-size: 11px; color: #5f6368; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 11px;
+      word-break: break-all;
+    }
+    ul#profiles { padding-left: 18px; margin: 6px 0; }
+    ul#profiles a { margin-right: 6px; }
+  </style>
+</head>
+<body>
+  <h1><span class="dot" id="dot"></span> nns-app</h1>
+
+  <div class="row">
+    <label for="profile">Profile</label>
+    <select id="profile"><option value="">— none —</option></select>
+  </div>
+  <div class="row">
+    <button id="connect">Connect</button>
+    <button id="disconnect">Disconnect</button>
+  </div>
+
+  <p id="status">Loading…</p>
+
+  <details>
+    <summary>Proxy login (first connect)</summary>
+    <p class="small">
+      Chrome asks for a proxy username and password once and remembers them.
+      Use the values below when the login prompt appears.
+    </p>
+    <p class="small">
+      username: <code id="user">—</code><br>
+      password: <button id="copy">Copy token</button>
+    </p>
+  </details>
+
+  <details open>
+    <summary>Profiles</summary>
+    <p class="small">
+      Import an <code>.nnsweb</code> bundle exported with
+      <code>nns-app gateway client export … --format nnsweb</code>.
+    </p>
+    <label for="file">Import .nnsweb</label>
+    <input type="file" id="file" accept=".nnsweb,.json,application/json">
+    <ul id="profiles"></ul>
+    <p class="small">
+      If Chrome cannot reach the bridge, its certificate must be trusted
+      first — see <code>chrome/README.md</code>.
+    </p>
+  </details>
+
+  <script src="popup.js"></script>
+</body>
+</html>

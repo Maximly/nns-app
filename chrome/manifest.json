@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "nns-app Web Client",
+  "version": "0.1.0",
+  "description": "Routes Chrome traffic through an nns-app gateway web client (.nnsweb profile). Browser-only: other applications are unaffected.",
+  "minimum_chrome_version": "110",
+  "permissions": [
+    "proxy",
+    "privacy",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "nns-app",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
