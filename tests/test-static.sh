@@ -298,14 +298,26 @@ grep -Fq 'recent_success' "$INSTALLER" || {
     echo 'bridge must treat real tunnel traffic as health ground truth' >&2
     exit 1
 }
-grep -Fq 'lastAuthChallengeAt' "$ROOT/chrome/background.js" || {
-    echo 'answered auth challenges must count as live browsing proof' >&2
+grep -Fq 'removedProfileIds: \[\]' "$ROOT/chrome/background.js" || {
+    echo 'tombstones must be part of the storage defaults' >&2
     exit 1
 }
-grep -Fq 'force' "$ROOT/chrome/background.js" | grep -Fq 'kickRecover' || {
-    echo 'proxy errors while blocked must force immediate recovery' >&2
+grep -Fq 'proxyIsOurs()' "$ROOT/chrome/background.js" | grep -Fq '.then' || {
+    echo 'ownership loss must be processed immediately on proxy changes' >&2
     exit 1
 }
+grep -Fq 'intent-held' "$ROOT/chrome/background.js" || {
+    echo 'profile removal must be driven by connection intent, not connected flag' >&2
+    exit 1
+}
+grep -Fq 'answering an auth challenge proves nothing' "$ROOT/chrome/background.js" || {
+    echo 'bridge verdict must be the only connectivity evidence' >&2
+    exit 1
+}
+if grep -Fq 'lastAuthChallengeAt' "$ROOT/chrome/background.js"; then
+    echo 'auth challenges must not override bridge health verdicts' >&2
+    exit 1
+fi
 grep -Fq 'sole arbiter of the blocked state' "$ROOT/chrome/background.js" || {
     echo 'individual proxy errors must not flip the badge; health check arbitrates' >&2
     exit 1

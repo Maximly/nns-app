@@ -87,14 +87,16 @@ Highlights are grouped by major release series. Individual patch and minor relea
   explicit disconnect), ownership loss keeps the connection intent and is
   re-asserted the moment chrome.proxy.settings.onChange reports the
   extension's proxy again, and tunnel health ground truth requires actual
-  bytes to flow (bare TCP connects no longer count). Answered proxy auth
-  challenges count as live proof of bridge reachability: while browsing
-  demonstrably works, a "bridge unreachable" probe verdict is overridden
-  (tunnel and auth failures stay authoritative), recovery re-checks run
-  within 15 seconds of browsing activity, and proxy errors while blocked
-  force an immediate re-check — so a gateway restart shows the honest
-  blocked badge during the outage and clears as soon as traffic flows
-  again. `/healthz` became an
+  bytes to flow (bare TCP connects no longer count). The bridge's verdict
+  is the ONLY connectivity evidence: answering an auth challenge proves
+  nothing about egress and can no longer override a failed health check;
+  worker restarts without a matching effective proxy transition to the
+  honest UNPROTECTED state instead of keeping a stale ON; profile removal
+  and replacement are driven by connection INTENT, so removing the
+  intent-held profile while unprotected also clears the underlying proxy;
+  proxy-change events process ownership loss immediately (only owned-proxy
+  re-verification is debounced); and removed-profile tombstones are part
+  of the storage defaults. `/healthz` became an
   end-to-end probe: the direct form
   requires the bearer token, and it answers 200 only after a marked
   egress TCP connect, TLS handshake, and HTTP exchange against the

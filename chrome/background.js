@@ -81,6 +81,7 @@ function getState() {
     webrtcOk: true,
     errorCode: "",
     lastError: "",
+    removedProfileIds: [],
   });
 }
 
@@ -276,7 +277,6 @@ chrome.webRequest.onAuthRequired.addListener(
           password: profile.token,
         },
       });
-      lastAuthChallengeAt = Date.now();
       kickRecover();
     })().catch(() => {
       // An exception while handling a challenge for a RECOGNIZED nns-app
@@ -316,10 +316,6 @@ function kickRecover(force = false) {
   lastRecoverKick = now;
   runExclusive(recoverTask).catch(() => {});
 }
-
-// The last time a proxy auth challenge for OUR gateway was answered with
-// credentials: live proof that Chrome reached the bridge and authenticated.
-let lastAuthChallengeAt = 0;
 
 // --- Connection state machine ---------------------------------------------
 
@@ -489,29 +485,36 @@ async function recoverTask(gen) {
   const webrtcOk = await verifyWebRTC();
   const probe = await healthCheck(profile);
   if (gen !== generation) return;
-  // Live proof trumps a "bridge unreachable" probe verdict: if Chrome just
-  // answered the bridge's auth challenge, the bridge demonstrably answers.
-  // Tunnel (egress) and auth failures stay authoritative regardless.
-  const browsingActive = Date.now() - lastAuthChallengeAt < 120 * 1000;
-  const ok = probe.ok || (browsingActive && probe.code === "tcp");
+  // The ONLY connectivity evidence is the bridge's own verdict: its probe
+  // plus its record of confirmed bytes through the tunnel. Answering an
+  // auth challenge proves nothing about egress, so no local override.
   await chrome.storage.local.set({
-    degraded: !ok,
+    degraded: !probe.ok,
     webrtcOk,
-    errorCode: ok ? "" : probe.code || "",
-    lastError: ok ? "" : probe.text,
+    errorCode: probe.code || "",
+    lastError: probe.ok ? "" : probe.text,
   });
   await refreshBadge();
 }
 
 // Effective proxy changes (another extension taking over, or restoring
-// our configuration) are picked up immediately instead of waiting for the
-// periodic alarm. Debounced: our own connect() also changes the setting.
+// our configuration) are picked up immediately. Ownership LOSS is always
+// processed at once — a dropped event could leave the wrong badge for
+// minutes; only the expensive re-verify of an owned proxy is debounced.
 let lastOwnershipCheck = 0;
 chrome.proxy.settings.onChange.addListener(() => {
-  const now = Date.now();
-  if (now - lastOwnershipCheck < 15000) return;
-  lastOwnershipCheck = now;
-  runExclusive(recoverTask).catch(() => {});
+  proxyIsOurs()
+    .then((ours) => {
+      if (!ours) {
+        runExclusive(recoverTask).catch(() => {});
+        return;
+      }
+      const now = Date.now();
+      if (now - lastOwnershipCheck < 15000) return;
+      lastOwnershipCheck = now;
+      runExclusive(recoverTask).catch(() => {});
+    })
+    .catch(() => {});
 });
 
 // Serialized profile operations (selection/import/removal must not race
@@ -538,12 +541,12 @@ async function importProfileTask(gen, profile, options = {}) {
     }
     return;
   }
-  if (existing && state.connected && profile.id === state.connectedId) {
-    // The CONNECTED profile is being replaced. Credential rotation (same
-    // endpoint) is transactional: update in place and stay connected —
-    // the proxy keeps protecting traffic, and the next auth challenge
-    // uses the new token. An endpoint change means a different gateway:
-    // require an explicit disconnect first.
+  if (existing && state.connectedId === profile.id) {
+    // The CONNECTED (or intent-held) profile is being replaced. Credential
+    // rotation (same endpoint) is transactional: update in place and stay
+    // as-is — the proxy keeps protecting traffic, and the next auth
+    // challenge uses the new token. An endpoint change means a different
+    // gateway: require an explicit disconnect first.
     if (existing.host === profile.host && existing.port === profile.port) {
       const rest = (state.profiles || []).filter((p) => p.id !== profile.id);
       await chrome.storage.local.set({ profiles: [...rest, profile] });
@@ -565,9 +568,12 @@ async function importProfileTask(gen, profile, options = {}) {
 async function removeProfileTask(gen, id) {
   const state = await getState();
   if (!findProfile(state, id)) throw new Error("Unknown profile.");
-  // A connected profile is removed only after a controlled disconnect:
-  // never delete the configuration a live proxy depends on.
-  if (state.connected && id === state.connectedId) {
+  // Removal is driven by connection INTENT: in the unprotected state
+  // `connected` is false but connectedId retains the intent and the
+  // underlying proxy may still apply. Deleting those credentials would
+  // orphan an unusable proxy, so disconnect (clearing our proxy) whenever
+  // the profile holds the intent.
+  if (id === state.connectedId) {
     await disconnectTask();
   }
   const after = await getState();
@@ -747,9 +753,20 @@ async function reconcileAfterRestart() {
     }
   }
   if (!applied) {
-    // No profile matches the effective proxy: clear stale transitional
-    // flags and let the normal state machine own what remains.
-    if (state.connecting && !state.connected) {
+    // No profile matches the effective proxy. A stored connection with
+    // intent but no matching proxy must not keep displaying ON: report
+    // the honest unprotected state (intent is preserved in connectedId).
+    if (state.connected) {
+      await chrome.storage.local.set({
+        connected: false,
+        connecting: false,
+        degraded: false,
+        webrtcOk: false,
+        errorCode: "unprotected",
+        lastError: GUIDANCE.unprotected,
+      });
+      await refreshBadge();
+    } else if (state.connecting) {
       await chrome.storage.local.set({ connecting: false });
       await refreshBadge();
     }

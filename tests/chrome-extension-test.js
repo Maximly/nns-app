@@ -798,7 +798,6 @@ async function main() {
     await m.chrome.storage.local.set({
       profiles: [],
       selectedId: null,
-      preloadDone: true,
       removedProfileIds: ["gw/browser"],
     });
     vm.runInContext(BG, vm.createContext({
@@ -847,8 +846,10 @@ async function main() {
     };
     await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
     await send(m.listeners, "connect");
+    // Ownership loss is processed IMMEDIATELY by the settings change
+    // listener — no alarm required.
     m.proxy.levelOfControl = "controlled_by_other_extension";
-    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    m.listeners.settingsChanged[0]();
     await new Promise((r) => setTimeout(r, 40));
     assert(m.state.connected === false, "ownership loss still connected");
     assert(m.state.errorCode === "unprotected", "not unprotected: " + m.state.errorCode);
@@ -861,10 +862,10 @@ async function main() {
     assert(m.state.errorCode === "", "unprotected state not cleared");
   });
 
-  // 25. Answered auth challenges are live proof: a "bridge unreachable"
-  // probe verdict is overridden while browsing demonstrably works, but
-  // tunnel (egress) failures stay authoritative.
-  await scenario("live browsing overrides stale unreachable verdict", async (m, ctx) => {
+  // 25. Answering an auth challenge proves nothing about egress: a
+  // "bridge unreachable" verdict must stay blocked even with recent
+  // challenges (the bridge's own verdict is the only evidence).
+  await scenario("auth challenges do not override bridge verdicts", async (m, ctx) => {
     let mode = "ok";
     ctx.fetch = async (url) => {
       if (url.endsWith("/healthz")) {
@@ -880,20 +881,66 @@ async function main() {
     m.listeners.alarm[0]({ name: "nns-web-recover" });
     await new Promise((r) => setTimeout(r, 40));
     assert(m.state.degraded === true, "unreachable verdict not blocked");
-    // Chrome just answered the bridge's auth challenge: browsing works.
+    // Chrome answers a challenge: must NOT clear the verdict.
     const handler = m.listeners.authRequired[0];
     await new Promise((res) =>
       handler({ isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407, requestId: "live-1" }, res));
     m.listeners.alarm[0]({ name: "nns-web-recover" });
     await new Promise((r) => setTimeout(r, 40));
-    assert(m.state.degraded === false, "live browsing did not clear the unreachable verdict");
+    assert(m.state.degraded === true, "auth challenge overrode the unreachable verdict");
 
-    // Tunnel failures stay authoritative even with recent challenges.
+    // Tunnel failures stay authoritative too.
     mode = "tunnel";
     m.listeners.alarm[0]({ name: "nns-web-recover" });
     await new Promise((r) => setTimeout(r, 40));
-    assert(m.state.degraded === true, "tunnel failure cleared by browsing proof");
+    assert(m.state.degraded === true, "tunnel failure cleared");
     assert(m.state.errorCode === "tunnel", "wrong classification: " + m.state.errorCode);
+  });
+
+  // 26. Worker restart without a matching effective proxy must not keep
+  // displaying connected.
+  await scenario("restart without matching proxy reports unprotected", async (m, ctx) => {
+    ctx.fetch = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({
+      profiles: [PROFILE],
+      selectedId: PROFILE.id,
+      connectedId: PROFILE.id,
+      connected: true,
+      connecting: false,
+    });
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert(m.state.connected === false, "restart kept connected without a matching proxy");
+    assert(m.state.errorCode === "unprotected", "not unprotected: " + m.state.errorCode);
+    assert(m.state.connectedId === PROFILE.id, "connection intent lost");
+  });
+
+  // 27. Removing the intent-held profile while unprotected clears the
+  // underlying proxy instead of orphaning it.
+  await scenario("removal while unprotected clears the proxy", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    m.proxy.levelOfControl = "controlled_by_other_extension";
+    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.connected === false && m.state.errorCode === "unprotected", "not unprotected");
+    const resp = await send(m.listeners, "removeProfile", { id: PROFILE.id });
+    assert(resp.ok, "removal failed: " + JSON.stringify(resp));
+    assert(m.state.connectedId === null, "intent not cleared on removal");
+    assert(m.state.profiles.length === 0, "profile not removed");
   });
 
   console.log("Chrome extension state-machine regression tests passed.");
