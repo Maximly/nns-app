@@ -19,14 +19,22 @@ Highlights are grouped by major release series. Individual patch and minor relea
   tunnel clients cannot export `.nnsweb`.
 - Web bridge egress honors the gateway's exit: host uplink for host-exit
   gateways; for VPN-backed (`--via`) gateways the bridge marks its sockets
-  (`SO_MARK`) and reuses the gateway policy-routing table, with the
-  upstream namespace accepting and NATing only marked traffic. Bridge
-  teardown removes its rules, chains and firewall opening; a dead bridge
-  fails closed rather than leaking around the VPN.
-- `gateway web start|stop|status <gateway> <client>` manages the bridge;
-  `client list`/`client status` show the access kind, web endpoint and
-  bridge service state. `rotate` replaces the token and restarts the
-  bridge; `revoke` stops the bridge and invalidates the token.
+  (`SO_MARK`) so the host-side fwmark policy rule routes them through the
+  gateway's table, while the upstream namespace accepts and NATs by the
+  gateway's dedicated transit source address — source-only, exactly like
+  the OpenVPN pool path, with the mark never required inside the
+  namespace. Bridge teardown removes its rules, chains and firewall
+  opening; a dead bridge fails closed rather than leaking around the VPN.
+- `gateway client add … --access web` enables and starts the bridge
+  automatically (the unit retries until the gateway data plane and upstream
+  tunnel are ready, and `gateway start` re-arms enabled bridges);
+  `gateway web start|stop|status` provides manual control, and
+  `gateway web cert <gateway> <cert.pem> <key.pem>` installs an
+  operator-supplied (for example Let's Encrypt) certificate pair,
+  validating it before restarting the bridges. `rotate` replaces the token
+  and restarts the bridge; `revoke` stops it and invalidates the token;
+  `client list`/`client status` show the access kind, endpoint and bridge
+  state.
 - Web clients work on OpenVPN and AmneziaWG gateways alike; the browser
   half is platform-independent, so Linux and macOS clients are identical.
 - Added the companion Chrome extension under `chrome/` (Manifest V3): it
@@ -34,9 +42,35 @@ Highlights are grouped by major release series. Individual patch and minor relea
   `chrome.proxy`, applies the WebRTC leak guard while connected, and fails
   closed when the bridge is unreachable. The first connect uses Chrome's
   native proxy login (client name + token, cached afterwards) because MV3
-  extensions cannot supply proxy credentials. `build.sh` packages it as
-  `install_chrome.zip` next to the platform installers, with the release
-  version wired into the packaged manifest (`version`/`version_name`).
+  extensions cannot supply proxy credentials. `build.sh` builds
+  `install_chrome`, a self-contained sideload installer with the packaged
+  extension embedded (release version wired into the manifest): it unpacks
+  to `~/Library/Application Support/nns-app/chrome-extension` on macOS and
+  `~/.local/share/nns-app/chrome-extension` on Linux (printing the
+  Cmd+Shift+G tip for the macOS file picker, which hides `~/Library`),
+  attempts `--load-extension`, and, given a `.nnsweb` bundle or PEM file,
+  trusts the bridge certificate on macOS (system keychain) and Linux
+  (update-ca-certificates / update-ca-trust / NSS). A supplied bundle is
+  also copied into the extension directory as `preload.json`, which the
+  extension auto-imports on first run, so after the Load unpacked click
+  only Connect remains. The bridge gained a token-registered per-IP
+  session endpoint (`POST /register`) and a `/healthz` probe: the
+  extension registers before enabling the proxy, so the native proxy login
+  dialog never appears (Basic auth stays as the non-browser fallback), and
+  the state machine distinguishes connecting/connected/blocked with a
+  periodic alarm that refreshes sessions and self-heals when the bridge
+  returns. Adding a web client also enables a per-gateway checker timer
+  (`nns-web-check@<gateway>.timer`) that verifies the data plane every
+  minute and rebuilds it when an upstream app restart has recreated the
+  namespace and orphaned the transit veth — the failure mode that
+  previously left bridges serving with blackholed egress; the checker
+  timer is armed by every bridge start, so clients created before the
+  checker existed are covered too. Web clients never open an OpenVPN
+  session, so `list`/`status` now report their connectivity from the
+  bridge's recorded activity (session refresh / authorized tunnels) with
+  a 15-minute window matching the extension's refresh cadence. The Web
+  Store submission zip is regenerated on demand with
+  `tools/package-chrome.py`.
 
 ## 2.2 — AnyConnect / OpenConnect backend (2026)
 

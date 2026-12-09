@@ -10,7 +10,7 @@ is available: a managed kernel `utun`, interface-scoped route and an opt-in C
 socket interposer. The macOS backend is **not a network namespace or a security
 sandbox**.
 
-**Current release:** 2.4.108 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
+**Current release:** 2.4.132 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
 
 ## Contents
 
@@ -715,7 +715,27 @@ exit (host uplink, or the gateway's `--via` VPN for VPN-backed gateways).
 sudo nns-app gateway client add relay-gateway laptop --access web
 sudo nns-app gateway client export relay-gateway laptop \
   --format nnsweb --output ~/laptop.nnsweb
-sudo nns-app gateway web start relay-gateway laptop
+# The bridge is enabled and started automatically by `add`; it retries
+# until the gateway data plane and upstream tunnel are ready.
+sudo nns-app gateway web status relay-gateway laptop
+```
+
+Adding the client enables and starts its bridge unit
+(`nns-web@<gateway>.<client>.service`) for the current boot and future ones;
+`gateway web stop|start` is only needed for manual control. `gateway start`
+re-arms enabled bridges as soon as the data plane is ready. A per-gateway
+checker (`nns-web-check@<gateway>.timer`) verifies the data plane every
+minute and rebuilds it if an upstream app restart orphaned the transit
+veth. Web clients never open an OpenVPN session, so `list`/`status` report
+their connectivity from the bridge's recorded activity instead of the
+OpenVPN status log (the extension refreshes its session every few minutes
+while connected).
+
+To use a publicly trusted certificate for browsers, install the pair on the
+gateway — bridges restart automatically to pick it up:
+
+```bash
+sudo nns-app gateway web cert relay-gateway fullchain.pem privkey.pem
 ```
 
 The exported `.nnsweb` bundle carries the bridge endpoint, the client token

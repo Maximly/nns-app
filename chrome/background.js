@@ -1,23 +1,36 @@
 // nns-app web client bridge controller.
 //
-// The proxy is configured without credentials: Chrome's proxy API cannot
-// carry them in MV3 (chrome.webRequest.onAuthRequired is enterprise-only),
-// so Chrome shows its native proxy login dialog on first use — username is
-// the client name, password is the token. Chrome caches proxy credentials
-// in the profile, so later connects are silent.
+// Connect flow: register a short-lived IP session at the bridge
+// (POST /register with the bundle token), then point Chrome's proxy at it
+// and verify with the bridge's /healthz endpoint. Sessions remove the proxy
+// login dialog: Chrome never sees a 407 because the bridge accepts the
+// registered IP. A periodic alarm refreshes the session and self-heals the
+// degraded state; the classic Basic credential remains the fallback when
+// the bridge does not support registration.
 //
 // Fail-closed by design: while connected, the proxy stays pointed at the
 // bridge; if the bridge is unreachable, traffic stops instead of leaking.
 "use strict";
 
 const WEBRTC_POLICY = "disable_non_proxied_udp";
-let savedWebRTC = null;
+const HEALTH_TIMEOUT_MS = 8000;
+const RECOVER_ALARM = "nns-web-recover";
+const RECOVER_PERIOD_MINUTES = 5;
+const BRIDGE_GUIDANCE =
+  "Check that the gateway is running the bridge " +
+  "(nns-app gateway web status), that the port is reachable, and that the " +
+  "bridge certificate is trusted in the OS store. Traffic is blocked, not " +
+  "leaked; the extension retries every few minutes.";
 
 function getState() {
   return chrome.storage.local.get({
     profiles: [],
     activeId: null,
     connected: false,
+    connecting: false,
+    degraded: false,
+    needsLogin: false,
+    lastError: "",
   });
 }
 
@@ -38,8 +51,15 @@ async function setProxy(profile) {
 }
 
 async function refreshBadge() {
-  const { connected } = await getState();
-  if (connected) {
+  const { connected, connecting, degraded } = await getState();
+  if (connecting) {
+    await chrome.action.setBadgeText({ text: "\u2026" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#5f6368" });
+  } else if (connected && degraded) {
+    // Proxy stays configured (fail-closed); the bridge is just unreachable.
+    await chrome.action.setBadgeText({ text: "!" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#e37400" });
+  } else if (connected) {
     await chrome.action.setBadgeText({ text: "ON" });
     await chrome.action.setBadgeBackgroundColor({ color: "#1a73e8" });
   } else {
@@ -48,33 +68,151 @@ async function refreshBadge() {
   }
 }
 
+async function fetchJson(url, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Registration runs directly (https, before the proxy is enabled) or
+// through the proxy (http inside the TLS tunnel to the bridge, which
+// serves it via the self-target path).
+async function registerSession(profile, scheme = "https") {
+  try {
+    const response = await fetchJson(
+      `${scheme}://${profile.host}:${profile.port}/register`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${profile.token}` },
+        cache: "no-store",
+      }
+    );
+    if (!response.ok) return false;
+    const body = await response.json();
+    return Boolean(body && body.ok === true);
+  } catch (error) {
+    return false;
+  }
+}
+
+// Health checks run after the proxy is enabled: http:// through the
+// HTTPS proxy tunnels to the bridge's own endpoint (self-target).
+async function healthCheck(profile) {
+  try {
+    const response = await fetchJson(
+      `http://${profile.host}:${profile.port}/healthz`,
+      { cache: "no-store" }
+    );
+    const text = await response.text();
+    return response.ok && text.trim() === "nns-web-ok";
+  } catch (error) {
+    return false;
+  }
+}
+
 async function connect() {
   const state = await getState();
   const profile = (state.profiles || []).find((p) => p.id === state.activeId);
   if (!profile) throw new Error("Select a profile first.");
 
-  const current = await chrome.privacy.network.webRTCIPHandlingPolicy.get({});
-  savedWebRTC = current.value || "default";
+  // Capture the policy to restore later; persist it so a service-worker
+  // restart cannot lose it.
+  const stored = await chrome.storage.local.get({ previousWebRTC: null });
+  if (!stored.previousWebRTC) {
+    const current = await chrome.privacy.network.webRTCIPHandlingPolicy.get({});
+    await chrome.storage.local.set({ previousWebRTC: current.value || "default" });
+  }
 
+  // Registration must reach the bridge directly, so start from a cleared proxy.
+  try {
+    await chrome.proxy.settings.clear({ scope: "regular" });
+  } catch (error) {
+    // Not our setting or already cleared; registration still attempts.
+  }
+  await chrome.storage.local.set({
+    connected: false,
+    connecting: true,
+    degraded: false,
+    needsLogin: false,
+    lastError: "",
+  });
+  await refreshBadge();
+
+  const registered = await registerSession(profile);
   await setProxy(profile);
   await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
-  await chrome.storage.local.set({ connected: true });
+  const healthy = await healthCheck(profile);
+  if (healthy) {
+    await chrome.alarms.create(RECOVER_ALARM, {
+      periodInMinutes: RECOVER_PERIOD_MINUTES,
+    });
+  }
+  await chrome.storage.local.set({
+    connected: true,
+    connecting: false,
+    degraded: !healthy,
+    needsLogin: !registered,
+    lastError: healthy
+      ? ""
+      : registered
+        ? `The bridge is unreachable (proxy connection failed). ${BRIDGE_GUIDANCE}`
+        : "The bridge did not accept the session registration; Chrome will " +
+          "show its proxy login dialog once \u2014 use the username and token " +
+          "shown in the popup.",
+  });
   await refreshBadge();
 }
 
 async function disconnect() {
+  await chrome.alarms.clear(RECOVER_ALARM);
   await chrome.proxy.settings.clear({ scope: "regular" });
-  if (savedWebRTC) {
+  const stored = await chrome.storage.local.get({ previousWebRTC: null });
+  if (stored.previousWebRTC) {
     try {
-      await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: savedWebRTC });
+      await chrome.privacy.network.webRTCIPHandlingPolicy.set({
+        value: stored.previousWebRTC,
+      });
     } catch (error) {
       // Restoring the previous policy is best-effort.
     }
+    await chrome.storage.local.remove("previousWebRTC");
   }
-  savedWebRTC = null;
-  await chrome.storage.local.set({ connected: false });
+  await chrome.storage.local.set({
+    connected: false,
+    connecting: false,
+    degraded: false,
+    needsLogin: false,
+    lastError: "",
+  });
   await refreshBadge();
 }
+
+// Refresh the session and clear the degraded state once the bridge answers.
+// Runs on a periodic alarm while connected, so sessions never lapse and a
+// recovered bridge reconnects without user action. Re-registration goes
+// through the proxy (http inside the tunnel) so it works while connected.
+async function recover() {
+  const state = await getState();
+  const profile = (state.profiles || []).find((p) => p.id === state.activeId);
+  if (!state.connected || !profile) return;
+  const registered = await registerSession(profile, "http");
+  const healthy = registered && (await healthCheck(profile));
+  const current = await getState();
+  if (healthy && current.degraded) {
+    await chrome.storage.local.set({ degraded: false, needsLogin: false, lastError: "" });
+    await refreshBadge();
+  } else if (!registered) {
+    await chrome.storage.local.set({ needsLogin: true });
+  }
+}
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === RECOVER_ALARM) await recover();
+});
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
@@ -100,7 +238,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 // The proxy setting persists in the Chrome profile across restarts; re-apply
-// the WebRTC guard and refresh the badge whenever the browser comes back.
+// the WebRTC guard, refresh the alarm, and validate the bridge once.
 chrome.runtime.onStartup.addListener(async () => {
   const { connected, profiles, activeId } = await getState();
   if (!connected) return;
@@ -112,19 +250,85 @@ chrome.runtime.onStartup.addListener(async () => {
   } catch (error) {
     // The persisted proxy setting already survives; nothing else to do.
   }
-  await refreshBadge();
+  await chrome.alarms.create(RECOVER_ALARM, {
+    periodInMinutes: RECOVER_PERIOD_MINUTES,
+  });
+  await recover();
 });
 
 chrome.runtime.onInstalled.addListener(refreshBadge);
 
-// Fail-closed bookkeeping: an unreachable bridge flips the badge off so the
-// popup can tell the user instead of pretending the tunnel is up.
-chrome.proxy.onProxyError.addListener(async () => {
+// Fail-closed bookkeeping: an unreachable bridge must never silently drop
+// the proxy, or traffic would leak. Instead the proxy stays configured and
+// the badge/popup surface an error state while the alarm keeps retrying.
+chrome.proxy.onProxyError.addListener(async (details) => {
   const { connected } = await getState();
-  if (connected) {
-    await chrome.storage.local.set({ connected: false });
-    await refreshBadge();
-  }
+  if (!connected) return;
+  const reason =
+    (details && (details.error || details.details)) || "proxy connection failed";
+  await chrome.storage.local.set({
+    degraded: true,
+    lastError: `Chrome reported a proxy error: ${reason}. ${BRIDGE_GUIDANCE}`,
+  });
+  await refreshBadge();
 });
 
-refreshBadge();
+// The install_chrome sideloader copies a .nnsweb bundle into the unpacked
+// extension directory as preload.json. Import it automatically so a
+// fresh install needs no manual bundle import in the popup.
+async function importPreload() {
+  let data;
+  try {
+    const response = await fetch(chrome.runtime.getURL("preload.json"), {
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    data = await response.json();
+  } catch (error) {
+    return;
+  }
+  if (!data || data.format !== "nnsweb") return;
+  const endpoint = data.endpoint || {};
+  const auth = data.auth || {};
+  if (!endpoint.host || !Number.isInteger(endpoint.port) ||
+      typeof auth.username !== "string" || !auth.username ||
+      typeof auth.token !== "string" || !auth.token) {
+    return;
+  }
+  const profile = {
+    id: `${data.gateway}/${data.client}`,
+    name: `${data.gateway}/${data.client}`,
+    host: endpoint.host,
+    port: endpoint.port,
+    username: auth.username,
+    token: auth.token,
+    generation: data.generation ?? 1,
+    ca: data.ca ?? "",
+  };
+  const state = await getState();
+  const existing = (state.profiles || []).find((p) => p.id === profile.id);
+  if (existing && existing.token === profile.token) return; // already imported
+  const rest = (state.profiles || []).filter((p) => p.id !== profile.id);
+  const activeId = state.activeId || profile.id;
+  await chrome.storage.local.set({ profiles: [...rest, profile], activeId });
+  await refreshBadge();
+}
+
+(async () => {
+  await importPreload();
+  const { connected } = await getState();
+  if (!connected) {
+    const stored = await chrome.storage.local.get({ previousWebRTC: null });
+    if (stored.previousWebRTC) {
+      try {
+        await chrome.privacy.network.webRTCIPHandlingPolicy.set({
+          value: stored.previousWebRTC,
+        });
+      } catch (error) {
+        // Best-effort restore after an unclean shutdown.
+      }
+      await chrome.storage.local.remove("previousWebRTC");
+    }
+  }
+  await refreshBadge();
+})();

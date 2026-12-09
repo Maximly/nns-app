@@ -63,10 +63,12 @@
   <p id="status">Loading…</p>
 
   <details>
-    <summary>Proxy login (first connect)</summary>
+    <summary>Proxy login (fallback only)</summary>
     <p class="small">
-      Chrome asks for a proxy username and password once and remembers them.
-      Use the values below when the login prompt appears.
+      Normally the extension registers a session at the bridge and no login
+      appears. If the bridge cannot accept registration, Chrome asks for a
+      proxy username and password once and remembers them — use the values
+      below when the login prompt appears.
     </p>
     <p class="small">
       username: <code id="user">—</code><br>

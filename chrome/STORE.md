@@ -42,9 +42,11 @@ FEATURES
 
 - Import .nnsweb profiles (gateway, client, generation, endpoint, token).
 - Multiple profiles, one active at a time; switch in two clicks.
-- One-time Chrome proxy login (username = client name, password = token),
-  cached afterwards; the popup copies the token for you.
-- ON/OFF badge and live status; settings re-applied after browser restarts.
+- No proxy login dialog: the extension registers a token session at the
+  bridge before connecting (Chrome's native proxy login remains only as a
+  fallback; the popup copies the token if ever needed).
+- ON/OFF badge and live status with health checks; the extension re-checks
+  the bridge periodically and reconnects automatically when it returns.
 - No background activity while disconnected.
 
 REQUIREMENTS
@@ -76,6 +78,8 @@ PERMISSIONS EXPLAINED
 - storage: keep imported profiles and connection state locally in Chrome.
   Nothing leaves the browser except browsing traffic, which goes to your
   gateway.
+- alarms: refresh the bridge session periodically and re-check the bridge
+  so a recovered gateway reconnects without user action.
 
 FAQ
 
@@ -85,9 +89,10 @@ certificate on the gateway, or add the bundle's certificate to your OS
 trust store, then retry.
 
 Q: A login dialog asks for proxy credentials.
-A: Enter the client name and the token shown in the popup — once. Chrome
-caches it. After rotating the client on the gateway, enter the new token
-when prompted again.
+A: Normally no dialog appears: the extension registers a session at the
+bridge with the bundle token. If the bridge cannot accept registration,
+Chrome falls back to its native proxy login — enter the client name and
+the token shown in the popup once; Chrome caches it.
 
 Q: Does it hide my IP from the gateway?
 A: No. The gateway is the exit and terminates the proxy TLS; it can see

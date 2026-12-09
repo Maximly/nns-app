@@ -443,6 +443,7 @@ CRL_TIMER_EOF
 Description=NNS web (browser) client bridge %i
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -459,14 +460,39 @@ TimeoutStopSec=10s
 WantedBy=multi-user.target
 WEB_UNIT_EOF
 
+    cat >"$WEB_CHECK_SERVICE" <<'WEB_CHECK_SERVICE_EOF'
+[Unit]
+Description=Reconcile NNS web bridge data plane for gateway %i
+ConditionPathExists=/etc/nns-app/gateways/%i/gateway.cfg
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nns_app.sh _web-check %i
+WEB_CHECK_SERVICE_EOF
+
+    cat >"$WEB_CHECK_TIMER" <<'WEB_CHECK_TIMER_EOF'
+[Unit]
+Description=Periodic NNS web bridge data-plane check for gateway %i
+
+[Timer]
+OnUnitActiveSec=60s
+AccuracySec=30s
+Unit=nns-web-check@%i.service
+
+[Install]
+WantedBy=timers.target
+WEB_CHECK_TIMER_EOF
+
     chmod 0644 "$NETNS_UNIT" "$VPN_UNIT" "$ONLINE_UNIT" "$DNS_PROXY_UNIT" \
         "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$MTU_SERVICE" "$MTU_TIMER" "$GATEWAY_UNIT" \
-        "$GATEWAY_CRL_SERVICE" "$GATEWAY_CRL_TIMER" "$WEB_UNIT"
+        "$GATEWAY_CRL_SERVICE" "$GATEWAY_CRL_TIMER" "$WEB_UNIT" \
+        "$WEB_CHECK_SERVICE" "$WEB_CHECK_TIMER"
     restore_selinux_contexts \
         "$ENGINE_PATH" "$USER_PATH" "$GIT_VIA_PATH" \
         "$NETNS_UNIT" "$VPN_UNIT" "$ONLINE_UNIT" "$DNS_PROXY_UNIT" \
         "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$MTU_SERVICE" "$MTU_TIMER" "$GATEWAY_UNIT" \
-        "$GATEWAY_CRL_SERVICE" "$GATEWAY_CRL_TIMER" "$WEB_UNIT"
+        "$GATEWAY_CRL_SERVICE" "$GATEWAY_CRL_TIMER" "$WEB_UNIT" \
+        "$WEB_CHECK_SERVICE" "$WEB_CHECK_TIMER"
     systemctl daemon-reload
 }
 

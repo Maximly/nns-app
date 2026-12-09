@@ -475,6 +475,12 @@ main() {
             web_down_exec "$2"
             exit
             ;;
+        _web-check)
+            require_root
+            [[ $# -eq 2 ]] || die "_web-check requires gateway_name."
+            web_check_exec "$2"
+            exit
+            ;;
         _gateway-tun-up)
             require_root
             # OpenVPN appends its generated TUN arguments after the command
@@ -1275,7 +1281,7 @@ main() {
                     ;;
                 web)
                     (( $# >= 4 )) ||
-                        die "Usage: nns-app gateway web <start|stop|status> <gateway_name> <client_name>"
+                        die "Usage: nns-app gateway web <start|stop|status|cert> <gateway_name> <client_name>"
                     case "$3" in
                         start)
                             [[ $# -eq 5 ]] ||
@@ -1291,6 +1297,11 @@ main() {
                             [[ $# -eq 5 ]] ||
                                 die "Usage: nns-app gateway web status <gateway_name> <client_name>"
                             gateway_web_client_status "$4" "$5"
+                            ;;
+                        cert)
+                            [[ $# -eq 6 ]] ||
+                                die "Usage: nns-app gateway web cert <gateway_name> <certificate.pem> <private-key.pem>"
+                            gateway_web_cert_install "$4" "$5" "$6"
                             ;;
                         *)
                             die "Unknown gateway web command '$3'."

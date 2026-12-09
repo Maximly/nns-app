@@ -187,10 +187,14 @@ VERSION=$(read_version)
 sync_readme_version "$VERSION"
 
 build_chrome() {
-    local output="$ROOT/install_chrome.zip" version
+    local output="$ROOT/install_chrome" version
     version=$(read_version)
-    python3 "$ROOT/tools/package-chrome.py" "$ROOT" "$output" || {
-        printf 'ERROR: Chrome extension packaging failed.\n' >&2
+    python3 "$ROOT/tools/package-chrome-installer.py" "$ROOT" "$output" || {
+        printf 'ERROR: Chrome sideload installer packaging failed.\n' >&2
+        exit 1
+    }
+    bash -n "$output" || {
+        printf 'ERROR: generated install_chrome failed its syntax check.\n' >&2
         exit 1
     }
     printf 'Built %s (nns-app version %s)\n' "$output" "$version"

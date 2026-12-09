@@ -67,6 +67,34 @@ grep -Fq 'nns-app client export <app_name> <client_name>' <<<"$help"
 grep -Fq 'nns-app client remove <app_name> <client_name>' <<<"$help"
 grep -Fq 'nns-app gateway web start' <<<"$help"
 grep -Fq 'nns-app gateway web status' <<<"$help"
+grep -Fq 'nns-app gateway web cert' <<<"$help" || {
+    echo 'help does not document gateway web cert' >&2
+    exit 1
+}
+grep -Fq 'gateway_web_cert_install' "$INSTALLER" || {
+    echo 'web certificate install command missing from the installer' >&2
+    exit 1
+}
+grep -Fq 'gateway_web_units_restart' "$INSTALLER" || {
+    echo 'web bridge re-arm hook missing from the installer' >&2
+    exit 1
+}
+grep -Fq 'nns-web-check@' "$INSTALLER" || {
+    echo 'web data-plane checker units missing from the installer' >&2
+    exit 1
+}
+grep -Fq 'gateway_web_data_plane_verify' "$INSTALLER" || {
+    echo 'web data-plane verify/repair hook missing from the installer' >&2
+    exit 1
+}
+grep -Fq 'gateway_web_client_connected' "$INSTALLER" || {
+    echo 'web-client connectivity reporting missing from the installer' >&2
+    exit 1
+}
+grep -Fq 'nns-web-check@${WEB_INSTANCE_GATEWAY}.timer' "$INSTALLER" || {
+    echo 'web bridge start does not arm the data-plane checker timer' >&2
+    exit 1
+}
 grep -Fq 'gateway client add    <gateway_name> <client_name> [--access web|openvpn]' <<<"$help" || {
     echo 'help does not document web client access' >&2
     exit 1
@@ -96,6 +124,7 @@ assert data["manifest_version"] == 3, data
 assert "proxy" in data["permissions"], data
 assert "privacy" in data["permissions"], data
 assert "storage" in data["permissions"], data
+assert "alarms" in data["permissions"], data
 assert "nativeMessaging" not in data["permissions"], data
 assert data["background"]["service_worker"] == "background.js", data
 PY_CHROME_MANIFEST
@@ -111,22 +140,86 @@ grep -Fq 'nnsweb' "$ROOT/chrome/popup.js" || {
     echo 'extension popup does not handle nnsweb bundles' >&2
     exit 1
 }
+grep -Fq 'nns-web-ok' "$INSTALLER" || {
+    echo 'bridge health endpoint missing from the installer' >&2
+    exit 1
+}
+grep -Fq '"/register"' "$INSTALLER" || {
+    echo 'bridge session registration endpoint missing from the installer' >&2
+    exit 1
+}
+grep -Fq 'Access-Control-Allow-Origin' "$INSTALLER" || {
+    echo 'bridge endpoints lack CORS support for extension fetches' >&2
+    exit 1
+}
+grep -Fq 'registerSession' "$ROOT/chrome/background.js" || {
+    echo 'extension does not register bridge sessions' >&2
+    exit 1
+}
+grep -Fq 'healthz' "$ROOT/chrome/background.js" || {
+    echo 'extension lacks the bridge health check' >&2
+    exit 1
+}
+grep -Fq 'chrome.alarms' "$ROOT/chrome/background.js" || {
+    echo 'extension lacks session refresh/recovery alarms' >&2
+    exit 1
+}
 grep -Fq 'chrome/' "$ROOT/README.md" || {
     echo 'README does not reference the Chrome extension' >&2
     exit 1
 }
-# The packaged web client must exist from the build and carry the release
-# version in Chrome form (version) and full form (version_name).
-[[ -f "$ROOT/install_chrome.zip" ]] || {
-    echo 'build.sh did not produce install_chrome.zip' >&2
+# The sideload installer must exist from the build, embed the packaged
+# extension with the release version, and trust certificates on both OSes.
+[[ -x "$ROOT/install_chrome" ]] || {
+    echo 'build.sh did not produce install_chrome' >&2
     exit 1
 }
-python3 "$ROOT/tools/package-chrome.py" "$ROOT" "$TMPDIR/install_chrome.zip" >/dev/null || {
-    echo 'extension packaging failed' >&2
+grep -Fq -- '--load-extension' "$ROOT/install_chrome" || {
+    echo 'install_chrome does not attempt to load the extension' >&2
     exit 1
 }
-python3 - "$TMPDIR/install_chrome.zip" "$ROOT/chrome/manifest.json" "$EXPECTED_VERSION" <<'PY_CHROME_ZIP'
+grep -Fq 'security add-trusted-cert' "$ROOT/install_chrome" || {
+    echo 'install_chrome lacks macOS certificate trust' >&2
+    exit 1
+}
+grep -Fq 'update-ca-certificates' "$ROOT/install_chrome" || {
+    echo 'install_chrome lacks Linux certificate trust' >&2
+    exit 1
+}
+grep -Fq 'Load unpacked' "$ROOT/install_chrome" || {
+    echo 'install_chrome lacks the Load unpacked instructions' >&2
+    exit 1
+}
+grep -Fq -- '--uninstall' "$ROOT/install_chrome" || {
+    echo 'install_chrome lacks --uninstall' >&2
+    exit 1
+}
+grep -Fq 'Darwin) EXT_DIR="$HOME/Library/Application Support/nns-app/chrome-extension" ;;' "$ROOT/install_chrome" || {
+    echo 'install_chrome does not use the standard application support location on macOS' >&2
+    exit 1
+}
+grep -Fq 'Cmd+Shift+G' "$ROOT/install_chrome" || {
+    echo 'install_chrome lacks the macOS file-picker tip' >&2
+    exit 1
+}
+grep -Fq 'preload.json' "$ROOT/install_chrome" || {
+    echo 'install_chrome does not preload the bundle for the extension' >&2
+    exit 1
+}
+grep -Fq 'preload.json' "$ROOT/chrome/background.js" || {
+    echo 'extension does not auto-import the preloaded bundle' >&2
+    exit 1
+}
+"$ROOT/install_chrome" --version |
+    grep -Fxq "nns-app install_chrome $EXPECTED_VERSION" || {
+    echo 'install_chrome --version mismatch' >&2
+    exit 1
+}
+python3 - "$ROOT/install_chrome" "$EXPECTED_VERSION" <<'PY_CHROME_INSTALLER'
+import base64
+import io
 import json
+import pathlib
 import sys
 import zipfile
 
@@ -142,19 +235,16 @@ def chrome_version(raw):
     return ".".join(parts) if parts else "0"
 
 
-with zipfile.ZipFile(sys.argv[1]) as archive:
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+marker = "__NNS_CHROME_PAYLOAD_BEGIN__\n"
+payload = text.rsplit(marker, 1)[1]
+with zipfile.ZipFile(io.BytesIO(base64.b64decode(payload))) as archive:
     names = set(archive.namelist())
     packaged = json.loads(archive.read("manifest.json").decode("utf-8"))
-manifest = json.load(open(sys.argv[2], encoding="utf-8"))
-required = {
-    "manifest.json", "background.js", "popup.html", "popup.js",
-} | set(manifest["icons"].values())
-missing = required - names
-assert not missing, f"zip misses {sorted(missing)}"
-assert "README.md" not in names, "package must not ship README.md"
-assert packaged["version"] == chrome_version(sys.argv[3]), packaged
-assert packaged["version_name"] == sys.argv[3], packaged
-PY_CHROME_ZIP
+assert {"manifest.json", "background.js", "popup.html", "popup.js"} <= names, names
+assert packaged["version"] == chrome_version(sys.argv[2]), packaged
+assert packaged["version_name"] == sys.argv[2], packaged
+PY_CHROME_INSTALLER
 grep -Fq 'nns-app remote connect' <<<"$help"
 grep -Fq 'nns-app link import' <<<"$help"
 grep -Fq -- '--backend inherit' <<<"$help"

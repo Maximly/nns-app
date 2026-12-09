@@ -108,6 +108,8 @@ readonly NETNS_UNIT="/etc/systemd/system/nns-netns@.service"
 readonly VPN_UNIT="/etc/systemd/system/nns-openvpn@.service"
 readonly GATEWAY_UNIT="/etc/systemd/system/nns-gateway@.service"
 readonly WEB_UNIT="/etc/systemd/system/nns-web@.service"
+readonly WEB_CHECK_SERVICE="/etc/systemd/system/nns-web-check@.service"
+readonly WEB_CHECK_TIMER="/etc/systemd/system/nns-web-check@.timer"
 readonly ONLINE_UNIT="/etc/systemd/system/nns-online@.service"
 readonly DNS_PROXY_UNIT="/etc/systemd/system/nns-dns@.service"
 readonly WATCHDOG_SERVICE="/etc/systemd/system/nns-watchdog@.service"
@@ -405,6 +407,7 @@ Usage:
   nns-app gateway web start  <gateway_name> <client_name>
   nns-app gateway web stop   <gateway_name> <client_name>
   nns-app gateway web status <gateway_name> <client_name>
+  nns-app gateway web cert   <gateway_name> <certificate.pem> <private-key.pem>
 
   nns-app link import <app_name> <bundle.nnslink>
   nns-app remote add <alias> --ssh <user@host> [--port <port>] [--identity <file>]

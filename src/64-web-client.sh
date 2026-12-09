@@ -136,11 +136,23 @@ CLIENT_CFG_EOF
     fi
 
     release_lock "gateway-$gateway"
+
+    # The bridge starts itself: enable for boot and start now. If the gateway
+    # data plane or the upstream tunnel is not ready yet, the unit retries
+    # (StartLimitIntervalSec=0) until it can bind, then serves.
+    unit="nns-web@${gateway}.${client}.service"
+    systemctl enable "$unit" >/dev/null 2>&1 ||
+        warn "Could not enable $unit for boot start."
+    systemctl enable "nns-web-check@${gateway}.timer" >/dev/null 2>&1 ||
+        warn "Could not enable the web data-plane checker for gateway '$gateway'."
+    if ! systemctl start "$unit" >/dev/null 2>&1; then
+        warn "The web bridge will keep retrying until the gateway data plane and upstream tunnel are ready."
+    fi
+
     log "Added web client '$client' to gateway '$gateway' (port $port)."
     log "Export it with:"
     log "  sudo nns-app gateway client export $gateway $client --format nnsweb --output ~/$gateway-$client.nnsweb"
-    log "Start the browser bridge with:"
-    log "  sudo nns-app gateway web start $gateway $client"
+    log "The bridge is enabled and starting; use 'nns-app gateway web status $gateway $client' to watch it."
 }
 
 # The .nnsweb bundle is plain JSON (0600, like exported OpenVPN profiles which
@@ -334,11 +346,66 @@ gateway_web_client_status() {
     release_lock "gateway-$gateway"
 }
 
-# Data-plane helpers. The bridge marks its own egress sockets (SO_MARK), so no
-# host-side iptables mark rules are needed: an fwmark policy rule sends marked
-# packets into the gateway's existing ROUTE_TABLE, and the upstream namespace
-# accepts/NATs only traffic carrying the per-gateway mark. For host-exit
-# gateways the bridge egresses through the host's own default route instead.
+# (Re)start every enabled web bridge of a gateway. Called after the gateway
+# data plane comes up so bridges unblock the moment their exit exists.
+gateway_web_units_restart() {
+    local gateway=$1 cdir client unit state
+    shopt -s nullglob
+    for cdir in "$(gateway_clients_dir "$gateway")"/*; do
+        [[ -f "$cdir/client.cfg" ]] || continue
+        client=$(basename "$cdir")
+        unit="nns-web@${gateway}.${client}.service"
+        systemctl is-enabled "$unit" >/dev/null 2>&1 || continue
+        state=$(systemctl is-active "$unit" 2>/dev/null || true)
+        if [[ "$state" == failed ]]; then
+            systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+        fi
+        systemctl restart "$unit" 2>/dev/null || true
+    done
+    shopt -u nullglob
+}
+
+# Install an operator-supplied certificate pair (e.g. Let's Encrypt) for the
+# web bridge and restart enabled bridges so it takes effect immediately.
+gateway_web_cert_install() {
+    require_root
+    local gateway=$1 cert_src=$2 key_src=$3 dir cert_pub key_pub
+    validate_gateway_name "$gateway"
+    [[ -n "$cert_src" && -n "$key_src" ]] ||
+        die "Usage: nns-app gateway web cert <gateway> <certificate.pem> <private-key.pem>"
+    [[ -f "$cert_src" && -f "$key_src" ]] ||
+        die "Certificate or key file does not exist."
+    openssl x509 -in "$cert_src" -noout >/dev/null 2>&1 ||
+        die "Not a valid X.509 certificate: $cert_src"
+    openssl pkey -in "$key_src" -noout >/dev/null 2>&1 ||
+        die "Not a valid private key: $key_src"
+    cert_pub=$(openssl x509 -in "$cert_src" -noout -pubkey 2>/dev/null |
+        openssl pkey -pubin -outform DER 2>/dev/null |
+        openssl dgst -sha256 2>/dev/null || true)
+    key_pub=$(openssl pkey -in "$key_src" -pubout 2>/dev/null |
+        openssl pkey -pubin -outform DER 2>/dev/null |
+        openssl dgst -sha256 2>/dev/null || true)
+    [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] ||
+        die "Certificate and private key do not match."
+    [[ -d "$(gateway_dir "$gateway")" ]] || die "Gateway '$gateway' is not configured."
+    dir=$(gateway_web_dir "$gateway")
+    install -d -o root -g root -m 0750 "$dir"
+    install -o root -g root -m 0644 "$cert_src" "$dir/web.crt"
+    install -o root -g root -m 0600 "$key_src" "$dir/web.key"
+    gateway_web_units_restart "$gateway"
+    log "Installed a new web bridge certificate for gateway '$gateway'."
+    if gateway_web_cert_self_signed "$dir/web.crt"; then
+        warn "The installed certificate is self-signed; browsers will still require OS trust."
+    fi
+}
+
+# Data-plane helpers. The bridge marks its own egress sockets (SO_MARK) so
+# the host-side fwmark policy rule can route them into the gateway's
+# ROUTE_TABLE. Inside the upstream namespace the mark is deliberately NOT
+# required: the gateway's transit host address is a dedicated per-gateway
+# /30, so the accept/NAT rules match on source alone — the same source-only
+# style the working OpenVPN pool path uses. For host-exit gateways the
+# bridge egresses through the host's own default route instead.
 gateway_web_mark() {
     printf '%d\n' $(( 0x6E730000 | (ROUTE_TABLE & 0xFFFF) ))
 }
@@ -353,7 +420,14 @@ gateway_web_data_plane_up() {
     local gateway=$1 runtime upstream_ns upstream_tun host_ip mark hex
     local web_fwd web_nat comment_fwd comment_nat
     if [[ ! -f "$(gateway_runtime_file "$gateway")" ]]; then
-        gateway_up "$gateway"
+        # Rebuild via the gateway service when it runs (a direct gateway_up
+        # would tear down the live OpenVPN tun); otherwise build it directly.
+        if systemctl is-active --quiet "nns-gateway@${gateway}.service"; then
+            systemctl restart "nns-gateway@${gateway}.service" ||
+                die "Could not restart the gateway service to build the data plane for '$gateway'."
+        else
+            gateway_up "$gateway"
+        fi
     fi
     runtime=$(gateway_runtime_file "$gateway")
     [[ -f "$runtime" ]] ||
@@ -377,8 +451,7 @@ gateway_web_data_plane_up() {
 
     netns_chain_ensure "$upstream_ns" filter "$web_fwd"
     ip netns exec "$upstream_ns" iptables -w -t filter -A "$web_fwd" \
-        -i "$GATEWAY_VETH_NS" -s "$host_ip" -o "$upstream_tun" \
-        -m mark --mark "$mark" -j ACCEPT
+        -i "$GATEWAY_VETH_NS" -s "$host_ip" -o "$upstream_tun" -j ACCEPT
     ip netns exec "$upstream_ns" iptables -w -t filter -A "$web_fwd" \
         -i "$upstream_tun" -d "$host_ip" -o "$GATEWAY_VETH_NS" \
         -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
@@ -387,7 +460,7 @@ gateway_web_data_plane_up() {
 
     netns_chain_ensure "$upstream_ns" nat "$web_nat"
     ip netns exec "$upstream_ns" iptables -w -t nat -A "$web_nat" \
-        -s "$host_ip" -o "$upstream_tun" -m mark --mark "$mark" -j MASQUERADE
+        -s "$host_ip" -o "$upstream_tun" -j MASQUERADE
     ip netns exec "$upstream_ns" iptables -w -t nat -A "$web_nat" -j RETURN
     netns_jump_add_once "$upstream_ns" nat POSTROUTING "$web_nat" "$comment_nat"
 }
@@ -449,6 +522,29 @@ gateway_web_firewall_down() {
     done
 }
 
+gateway_web_client_state_file() {
+    printf '%s/web-%s.state\n' "$(gateway_runtime_dir "$1")" "$2"
+}
+
+# Last activity epoch recorded by the bridge (session registrations and
+# authorized tunnels; the extension refreshes its session every few minutes).
+gateway_web_client_activity() {
+    local file last
+    file=$(gateway_web_client_state_file "$1" "$2")
+    [[ -f "$file" ]] || return 1
+    last=$(cat "$file" 2>/dev/null || true)
+    [[ "$last" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$last"
+}
+
+gateway_web_client_connected() {
+    local last now
+    last=$(gateway_web_client_activity "$1" "$2" 2>/dev/null || true)
+    [[ -n "$last" ]] || return 1
+    now=$(date +%s)
+    (( now - last <= 900 ))
+}
+
 # systemd entry points: instance is "<gateway>.<client>".
 web_parse_instance() {
     local instance=$1
@@ -458,6 +554,62 @@ web_parse_instance() {
     WEB_INSTANCE_CLIENT=${instance#*.}
     validate_gateway_name "$WEB_INSTANCE_GATEWAY"
     validate_gateway_client_name "$WEB_INSTANCE_CLIENT"
+}
+
+# Verify the gateway data plane still owns its transit veth inside the
+# upstream namespace. An upstream app restart recreates the namespace and
+# destroys the veth peer; without this check the bridge keeps serving with
+# its marked egress blackholed (connections time out) until someone
+# remembers to restart the gateway.
+#
+# Repair goes through the gateway SERVICE, never a direct gateway_up call:
+# gateway_up tears down the live OpenVPN tun, which is only safe while the
+# server is not running (its ExecStartPre sequence).
+gateway_web_data_plane_verify() {
+    local gateway=$1 runtime upstream_ns
+    if [[ ! -f "$(gateway_runtime_file "$gateway")" ]]; then
+        if systemctl is-active --quiet "nns-gateway@${gateway}.service"; then
+            warn "Gateway '$gateway' data plane runtime is missing; restarting its service to rebuild it."
+            systemctl restart "nns-gateway@${gateway}.service" ||
+                warn "Could not restart the gateway service for '$gateway'."
+        else
+            gateway_up "$gateway"
+        fi
+        return 0
+    fi
+    runtime=$(gateway_runtime_file "$gateway")
+    upstream_ns=$(runtime_read_value "$runtime" UPSTREAM_NS_RUNTIME 2>/dev/null || true)
+    if [[ -z "$upstream_ns" ]] ||
+       ! ip netns exec "$upstream_ns" ip link show "$GATEWAY_VETH_NS" >/dev/null 2>&1; then
+        warn "Upstream namespace lost the gateway transit veth; restarting the gateway service to rebuild its data plane."
+        systemctl restart "nns-gateway@${gateway}.service" ||
+            warn "Could not restart the gateway service for '$gateway'."
+    fi
+}
+
+# systemd timer entry point: reconcile an enabled gateway's web data plane.
+web_check_exec() {
+    require_root
+    local gateway=$1 cdir client port
+    validate_gateway_name "$gateway"
+    [[ -f "$(gateway_cfg_file "$gateway")" ]] || return 0
+    load_gateway_cfg "$gateway"
+    if [[ "${VIA_APP:-host}" == host ]]; then
+        # Host-exit bridges need only their firewall rule; re-assert it.
+        shopt -s nullglob
+        for cdir in "$(gateway_clients_dir "$gateway")"/*; do
+            [[ -f "$cdir/client.cfg" ]] || continue
+            client=$(basename "$cdir")
+            gateway_client_load "$gateway" "$client" 2>/dev/null || continue
+            [[ "${ACCESS:-openvpn}" == web && "${STATUS:-}" == active ]] || continue
+            port=${WEB_PORT:-}
+            [[ "$port" =~ ^[0-9]+$ ]] && gateway_web_firewall_up "$gateway" "$port"
+        done
+        shopt -u nullglob
+        return 0
+    fi
+    gateway_web_data_plane_verify "$gateway"
+    gateway_web_data_plane_up "$gateway"
 }
 
 web_up_exec() {
@@ -478,6 +630,10 @@ web_up_exec() {
     if [[ "${VIA_APP:-host}" != host ]]; then
         gateway_web_data_plane_up "$WEB_INSTANCE_GATEWAY"
     fi
+    # Keep the data-plane checker armed, including for clients created before
+    # the checker existed: unit reinstall alone never enables its timer.
+    systemctl enable --now "nns-web-check@${WEB_INSTANCE_GATEWAY}.timer" \
+        >/dev/null 2>&1 || true
     log "Web client '$WEB_INSTANCE_CLIENT' data plane is ready on port $port/tcp."
 }
 
@@ -517,9 +673,18 @@ web_proxy_exec() {
     [[ -f "$cert" && -f "$key" ]] ||
         die "Web bridge certificate is missing for gateway '$WEB_INSTANCE_GATEWAY'."
     [[ "${VIA_APP:-host}" == host ]] || mark=$(gateway_web_mark)
+    install -d -o root -g root -m 0755 \
+        "$(gateway_runtime_dir "$WEB_INSTANCE_GATEWAY")" 2>/dev/null || true
     exec python3 - "$WEB_PORT" "$WEB_INSTANCE_CLIENT" "$WEB_TOKEN" \
-        "$cert" "$key" "$mark" <<'PY_NNS_WEB_PROXY'
+        "$cert" "$key" "$mark" "${PUBLIC_HOST:-}" \
+        "$(gateway_web_client_state_file "$WEB_INSTANCE_GATEWAY" "$WEB_INSTANCE_CLIENT")" \
+        <<'PY_NNS_WEB_PROXY'
 """nns-app web client bridge: HTTPS CONNECT proxy with token auth.
+
+The browser flow registers a short-lived session (POST /register with a
+Bearer token) so CONNECT tunnels from that IP need no Proxy-Authorization
+header and Chrome never shows a proxy login dialog. The classic Basic
+credential stays accepted as a fallback for non-browser clients.
 
 Egress: when a mark is given (VPN-backed gateway), every upstream socket is
 marked with SO_MARK before connect so the gateway's fwmark policy rule routes
@@ -527,18 +692,59 @@ it through the upstream VPN namespace. A mark of 0 leaves host routing.
 """
 import base64
 import hmac
+import json
 import select
 import socket
 import ssl
 import struct
 import sys
 import threading
+import time
 
 port = int(sys.argv[1])
 client = sys.argv[2]
 token = sys.argv[3]
 cert, key = sys.argv[4], sys.argv[5]
 mark = int(sys.argv[6])
+public_host = sys.argv[7].lower()
+state_file = sys.argv[8] if len(sys.argv) > 8 else ""
+
+SESSION_TTL = 12 * 3600
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+LAST_STATE_WRITE = 0.0
+
+
+def touch_state():
+    """Record bridge activity so the host can report web-client connectivity."""
+    global LAST_STATE_WRITE
+    if not state_file:
+        return
+    now = time.time()
+    if now - LAST_STATE_WRITE < 30:
+        return
+    LAST_STATE_WRITE = now
+    try:
+        with open(state_file, "w", encoding="utf-8") as fh:
+            fh.write("%d\n" % int(now))
+    except OSError:
+        pass
+
+# The bridge's tiny HTTP endpoints (register/healthz) are called cross-origin
+# from the extension service worker, so they must answer CORS preflights and
+# carry Access-Control-Allow-Origin on their responses. Tunnel responses do
+# not need CORS: proxy traffic bypasses it.
+CORS_HEADERS = (
+    b"Access-Control-Allow-Origin: *\r\n"
+    b"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    b"Access-Control-Allow-Headers: authorization, content-type, cache-control\r\n"
+    b"Access-Control-Max-Age: 86400\r\n"
+)
+
+# Shared across listener threads; also used for the inner TLS layer of
+# self-target CONNECT handling.
+SERVER_CONTEXT = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+SERVER_CONTEXT.minimum_version = ssl.TLSVersion.TLSv1_2
 
 RESP_407 = (
     b"HTTP/1.1 407 Proxy Authentication Required\r\n"
@@ -551,6 +757,14 @@ RESP_400 = (
 )
 RESP_502 = (
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
+RESP_403 = (
+    b"HTTP/1.1 403 Forbidden\r\n" + CORS_HEADERS
+    + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+)
+RESP_404 = (
+    b"HTTP/1.1 404 Not Found\r\n" + CORS_HEADERS
+    + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
 )
 
 
@@ -575,6 +789,43 @@ def check_auth(head):
         user, _, password = decoded.partition(":")
         return hmac.compare_digest(user, client) and hmac.compare_digest(password, token)
     return False
+
+
+def check_bearer(head):
+    for raw in head.split(b"\r\n")[1:]:
+        if b":" not in raw:
+            continue
+        name, _, value = raw.partition(b":")
+        if name.strip().lower() != b"authorization":
+            continue
+        scheme, _, credentials = value.strip().partition(b" ")
+        if scheme.lower() != b"bearer":
+            return False
+        return hmac.compare_digest(credentials, token.encode("utf-8"))
+    return False
+
+
+def session_valid(ip):
+    with SESSIONS_LOCK:
+        expiry = SESSIONS.get(ip, 0)
+        if expiry and expiry > time.time():
+            return True
+        SESSIONS.pop(ip, None)
+        return False
+
+
+def session_register(ip):
+    with SESSIONS_LOCK:
+        SESSIONS[ip] = time.time() + SESSION_TTL
+    touch_state()
+
+
+def send_json_response(tls_conn, status, payload):
+    body = json.dumps(payload).encode("utf-8")
+    tls_conn.sendall(
+        status + b"\r\n" + CORS_HEADERS + b"Content-Type: application/json\r\nContent-Length: "
+        + str(len(body)).encode("utf-8") + b"\r\nConnection: close\r\n\r\n" + body
+    )
 
 
 def relay(conn, upstream):
@@ -646,6 +897,57 @@ def connect_target(target):
     return upstream
 
 
+def is_self_target(target):
+    try:
+        host, _, port_s = target.rpartition(b":")
+        return (
+            host.lower() == public_host.encode("utf-8")
+            and port_s.isdigit()
+            and int(port_s) == port
+        )
+    except Exception:
+        return False
+
+
+def handle_self_target(tls_conn, peer_ip):
+    """Serve the bridge's own tiny endpoints inside a self-CONNECT.
+
+    Callers tunnel http:// requests to the bridge itself (Chrome sends
+    CONNECT for everything through an HTTPS proxy), so the inner request
+    is plaintext inside the already-TLS outer tunnel.
+    """
+    tls_conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+    inner = b""
+    tls_conn.settimeout(10)
+    while b"\r\n\r\n" not in inner:
+        chunk = tls_conn.recv(4096)
+        if not chunk:
+            return
+        inner += chunk
+        if len(inner) > 16384:
+            break
+    line = inner.split(b"\r\n", 1)[0]
+    parts = line.split()
+    method = parts[0].upper() if parts else b""
+    path = parts[1] if len(parts) > 1 else b""
+    if method == b"GET" and path == b"/healthz":
+        body = b"nns-web-ok"
+        tls_conn.sendall(
+            b"HTTP/1.1 200 OK\r\n" + CORS_HEADERS
+            + b"Content-Length: " + str(len(body)).encode("utf-8")
+            + b"\r\nConnection: close\r\n\r\n" + body
+        )
+    elif method == b"POST" and path == b"/register":
+        if check_bearer(inner):
+            session_register(peer_ip)
+            send_json_response(tls_conn, b"HTTP/1.1 200 OK",
+                               {"ok": True, "expires_in": SESSION_TTL})
+        else:
+            tls_conn.sendall(RESP_403)
+    else:
+        tls_conn.sendall(RESP_404)
+
+
 def handle(tls_conn):
     try:
         tls_conn.settimeout(15)
@@ -661,18 +963,68 @@ def handle(tls_conn):
         head, _, tail = buf.partition(b"\r\n\r\n")
         request_line, _, _ = head.partition(b"\r\n")
         parts = request_line.split()
-        if len(parts) < 3 or parts[0].upper() != b"CONNECT" and \
-                not parts[1].startswith(b"http://"):
+        method = parts[0].upper() if parts else b""
+        target = parts[1] if len(parts) > 1 else b""
+        try:
+            peer_ip = tls_conn.getpeername()[0]
+        except OSError:
+            peer_ip = ""
+
+        # Absolute-form requests to the bridge's own endpoints (curl sends
+        # these for http:// targets through an HTTPS proxy) normalize to
+        # origin-form so the /healthz and /register branches below match.
+        if target.startswith(b"http://"):
+            authority, _, inner_path = target[len(b"http://"):].partition(b"/")
+            if authority == public_host.encode("utf-8") + b":" + str(port).encode("utf-8"):
+                target = (b"/" + inner_path) if inner_path else b"/"
+
+        # CORS preflight for the extension's cross-origin endpoint calls.
+        if method == b"OPTIONS":
+            tls_conn.sendall(
+                b"HTTP/1.1 204 No Content\r\n" + CORS_HEADERS
+                + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            return
+
+        # Origin-form registration and liveness probe: the extension calls
+        # these directly (https, before the proxy is set) or through the
+        # proxy (curl absolute-form / Chrome CONNECT self-target).
+        if method == b"GET" and target == b"/healthz":
+            body = b"nns-web-ok"
+            tls_conn.sendall(
+                b"HTTP/1.1 200 OK\r\n" + CORS_HEADERS
+                + b"Content-Length: " + str(len(body)).encode("utf-8")
+                + b"\r\nConnection: close\r\n\r\n" + body
+            )
+            return
+        if method == b"POST" and target == b"/register":
+            if check_bearer(head):
+                session_register(peer_ip)
+                send_json_response(tls_conn, b"HTTP/1.1 200 OK",
+                                   {"ok": True, "expires_in": SESSION_TTL})
+            else:
+                tls_conn.sendall(RESP_403)
+            return
+
+        if len(parts) < 3 or (method != b"CONNECT" and not target.startswith(b"http://")):
             tls_conn.sendall(RESP_400)
             return
-        if not check_auth(head):
+
+        # Authorize by the classic Basic proxy credential or by a session
+        # registered for this client IP (the browser flow — no login dialog).
+        if not check_auth(head) and not session_valid(peer_ip):
             tls_conn.sendall(RESP_407)
             return
-        if parts[0].upper() == b"CONNECT":
+        touch_state()
+
+        if method == b"CONNECT":
+            if is_self_target(target):
+                handle_self_target(tls_conn, peer_ip)
+                return
             try:
-                upstream = connect_target(parts[1])
+                upstream = connect_target(target)
             except (OSError, ValueError, ssl.SSLError) as exc:
-                log("connect to %s failed: %s" % (parts[1], exc))
+                log("connect to %s failed: %s" % (target, exc))
                 tls_conn.sendall(RESP_502)
                 return
             tls_conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -681,13 +1033,13 @@ def handle(tls_conn):
             # an HTTPS proxy): rewrite to origin-form, drop hop-by-hop proxy
             # headers and force connection close so the relay ends cleanly.
             try:
-                upstream = connect_target(parts[1])
+                upstream = connect_target(target)
             except (OSError, ValueError, ssl.SSLError) as exc:
-                log("connect to %s failed: %s" % (parts[1], exc))
+                log("connect to %s failed: %s" % (target, exc))
                 tls_conn.sendall(RESP_502)
                 return
-            target = parts[1].decode("ascii", "replace")
-            path = target.split("/", 3)[3] if target.count("/") >= 3 else ""
+            decoded = target.decode("ascii", "replace")
+            path = decoded.split("/", 3)[3] if decoded.count("/") >= 3 else ""
             if not path.startswith("/"):
                 path = "/" + path
             forwarded = []
@@ -720,9 +1072,7 @@ def handle(tls_conn):
 
 
 def main():
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(cert, key)
+    SERVER_CONTEXT.load_cert_chain(cert, key)
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("0.0.0.0", port))
@@ -734,7 +1084,7 @@ def main():
         except OSError:
             continue
         try:
-            tls_conn = context.wrap_socket(conn, server_side=True)
+            tls_conn = SERVER_CONTEXT.wrap_socket(conn, server_side=True)
         except (OSError, ssl.SSLError):
             conn.close()
             continue

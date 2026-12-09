@@ -25,6 +25,21 @@ function validBundle(data) {
 function statusText(state) {
   const profile = activeProfile(state.profiles, state.activeId);
   if (!state.activeId || !profile) return "Import an .nnsweb profile to start.";
+  if (state.connecting) {
+    return `Connecting \u2192 ${profile.host}:${profile.port}\n` +
+      "Registering the session and verifying the bridge\u2026";
+  }
+  if (state.connected && state.degraded) {
+    const login = state.needsLogin
+      ? "The bridge did not accept session registration \u2014 Chrome will " +
+        "show its proxy login dialog once (see \u201cProxy login\u201d below).\n"
+      : "";
+    const hint =
+      "Traffic is being blocked, not leaked. Fix the bridge or press " +
+      "Disconnect to restore direct browsing.\n" +
+      (state.lastError || "");
+    return `Bridge unreachable \u00b7 ${profile.host}:${profile.port}\n${login}${hint}`;
+  }
   const line = state.connected
     ? `Connected \u2192 ${profile.host}:${profile.port} (generation ${profile.generation})`
     : `Disconnected \u00b7 ${profile.host}:${profile.port}`;

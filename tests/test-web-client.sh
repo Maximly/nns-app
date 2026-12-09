@@ -26,6 +26,7 @@ gateway_cfg_file() { printf '%s/gateways/%s/gateway.cfg\n' "$TEST_TMP" "$1"; }
 gateway_clients_dir() { printf '%s/gateways/%s/clients\n' "$TEST_TMP" "$1"; }
 gateway_client_dir() { printf '%s/gateways/%s/clients/%s\n' "$TEST_TMP" "$1" "$2"; }
 gateway_runtime_file() { printf '%s/runtime/gateways/%s/runtime.env\n' "$TEST_TMP" "$1"; }
+gateway_runtime_dir() { printf '%s/runtime/gateways/%s\n' "$TEST_TMP" "$1"; }
 load_gateway_cfg() {
     reset_gateway_cfg_vars
     # shellcheck disable=SC1090
@@ -162,6 +163,18 @@ main gateway client add webgw carol --access web >/dev/null
 if ( main gateway client add webgw dave --fixed-ip ) >/dev/null 2>&1; then
     fail 'invalid fixed-ip option accepted'
 fi
+# add enables and starts the bridge unit automatically.
+grep -Fq 'systemctl enable nns-web@webgw.browser.service' "$SYSTEMCTL_LOG" ||
+    fail 'add did not enable the bridge unit'
+grep -Fq 'systemctl start nns-web@webgw.browser.service' "$SYSTEMCTL_LOG" ||
+    fail 'add did not start the bridge unit'
+grep -Fq 'systemctl enable nns-web-check@webgw.timer' "$SYSTEMCTL_LOG" ||
+    fail 'add did not enable the data-plane checker timer'
+# gateway data plane bring-up re-arms enabled bridges.
+restarts_before=$(grep -c 'systemctl restart nns-web@webgw.browser.service' "$SYSTEMCTL_LOG" || true)
+gateway_web_units_restart webgw >/dev/null
+[[ "$(grep -c 'systemctl restart nns-web@webgw.browser.service' "$SYSTEMCTL_LOG" || true)" -gt "$restarts_before" ]] ||
+    fail 'gateway data plane did not re-arm the bridge'
 
 # --- list/status show the access kind --------------------------------------
 out=$(main gateway client list webgw)
@@ -209,6 +222,28 @@ fi
 main gateway client export webgw browser --output "$TEST_TMP/auto.nnsweb" >/dev/null
 [[ -f "$TEST_TMP/auto.nnsweb" ]] || fail 'auto format did not pick nnsweb'
 
+# --- operator-supplied certificate installation -----------------------------
+op_cert="$TEST_TMP/op.crt"
+op_key="$TEST_TMP/op.key"
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 \
+    -keyout "$op_key" -out "$op_cert" -subj "/CN=198.51.100.40" 2>/dev/null
+old_cert=$(shasum "$(gateway_web_dir webgw)/web.crt" | awk '{print $1}')
+main gateway web cert webgw "$op_cert" "$op_key" >/dev/null
+new_cert=$(shasum "$(gateway_web_dir webgw)/web.crt" | awk '{print $1}')
+[[ -n "$new_cert" && "$new_cert" != "$old_cert" ]] || fail 'operator certificate not installed'
+restarts_before=$(grep -c 'systemctl restart nns-web@webgw.browser.service' "$SYSTEMCTL_LOG" || true)
+main gateway web cert webgw "$op_cert" "$op_key" >/dev/null
+[[ "$(grep -c 'systemctl restart nns-web@webgw.browser.service' "$SYSTEMCTL_LOG" || true)" -gt "$restarts_before" ]] ||
+    fail 'cert install did not restart the bridge'
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 \
+    -keyout "$TEST_TMP/bad.key" -out "$TEST_TMP/bad.crt" -subj "/CN=x" 2>/dev/null
+if ( main gateway web cert webgw "$op_cert" "$TEST_TMP/bad.key" ) >/dev/null 2>&1; then
+    fail 'mismatched certificate pair accepted'
+fi
+if ( main gateway web cert webgw "$TEST_TMP/missing.crt" "$TEST_TMP/missing.key" ) >/dev/null 2>&1; then
+    fail 'missing certificate pair accepted'
+fi
+
 # --- rotate: token replaced, generation bumped, bridge restarted ------------
 TEST_BRIDGE_ACTIVE=on
 main gateway client rotate webgw browser >/dev/null
@@ -246,10 +281,14 @@ main gateway client add viaweb proxy --access web >/dev/null
 web_up_exec viaweb.proxy >/dev/null
 grep -Fq "ip rule add priority 12002 fwmark $TEST_RULE_MARK lookup 22002" "$IP_LOG" ||
     fail 'web egress fwmark rule not installed'
-grep -Fq -- "-m mark --mark $TEST_RULE_MARK -j ACCEPT" "$IP_LOG" ||
+grep -Fq -- "-s 10.239.0.2 -o tun0 -j ACCEPT" "$IP_LOG" ||
     fail 'upstream accept rule not installed'
-grep -Fq -- "-m mark --mark $TEST_RULE_MARK -j MASQUERADE" "$IP_LOG" ||
+grep -Fq -- "-s 10.239.0.2 -o tun0 -j MASQUERADE" "$IP_LOG" ||
     fail 'upstream NAT rule not installed'
+# Namespace rules must be source-only (the mark stays host-side).
+if grep -Fq -- '-m mark --mark' "$IP_LOG"; then
+    fail 'namespace rules must not require the fwmark'
+fi
 grep -Fq 'nns-app:gateway:viaweb:web-forward' "$IP_LOG" ||
     fail 'web forward chain not jumped'
 grep -Fq 'nns-app:gateway:viaweb:web-nat' "$IP_LOG" ||
@@ -262,6 +301,11 @@ grep -Fq "ip rule del priority 12002 fwmark $TEST_RULE_MARK lookup 22002" "$IP_L
     fail 'web egress fwmark rule not removed'
 grep -Fq -- '-X NGNcafebabeFW' "$IP_LOG" || fail 'web forward chain not removed'
 grep -Fq -- '-X NGNcafebabeNW' "$IP_LOG" || fail 'web NAT chain not removed'
+# The periodic checker re-applies the data plane without a full rebuild.
+rm -f "$TEST_TMP/rule.present"
+web_check_exec viaweb >/dev/null
+grep -Fq "ip rule add priority 12002 fwmark $TEST_RULE_MARK lookup 22002" "$IP_LOG" ||
+    fail 'web checker did not re-apply the fwmark rule'
 
 # --- web clients work on AmneziaWG gateways too -----------------------------
 mkdir -p "$TEST_TMP/gateways/awgweb/clients"
@@ -291,12 +335,28 @@ main client revoke awgweb peer >/dev/null
 main client remove awgweb peer >/dev/null
 [[ ! -e "$(gateway_client_dir awgweb peer)" ]] || fail 'AWG web client not removed'
 
-# --- live bridge: HTTPS CONNECT + token auth against a local server ---------
-main gateway client add webgw browser --access web >/dev/null
-token=$(client_cfg_value webgw browser WEB_TOKEN)
-port=$(client_cfg_value webgw browser WEB_PORT)
+# --- live bridge: sessions, healthz and CONNECT against a local server ------
+# localgw uses PUBLIC_HOST=127.0.0.1 so the bridge's self-target endpoints
+# (/healthz, /register through the proxy) are reachable in the test.
+mkdir -p "$TEST_TMP/gateways/localgw/clients"
+cat >"$TEST_TMP/gateways/localgw/gateway.cfg" <<'EOF'
+GATEWAY_BACKEND=openvpn
+TRANSPORT=direct
+OPENVPN_COMPAT=modern
+PUBLIC_HOST=127.0.0.1
+PUBLIC_PORT=1194
+LISTEN_PROTO=udp
+VIA_APP=host
+ROUTE_TABLE=22004
+RULE_PRIORITY=12004
+HOST_FWD_CHAIN=NGHabcd1234F
+EOF
+main gateway client add localgw browser --access web >/dev/null
+token=$(client_cfg_value localgw browser WEB_TOKEN)
+port=$(client_cfg_value localgw browser WEB_PORT)
+mkdir -p "$(gateway_runtime_dir localgw)"
 : >"$TEST_TMP/bridge.log"
-( web_proxy_exec webgw.browser ) >"$TEST_TMP/bridge.log" 2>&1 &
+( web_proxy_exec localgw.browser ) >"$TEST_TMP/bridge.log" 2>&1 &
 BRIDGE_PID=$!
 : >"$TEST_TMP/http_port"
 python3 - "$TEST_TMP" >"$TEST_TMP/http_port" 2>"$TEST_TMP/http.err" <<'PY_HTTP' &
@@ -327,14 +387,70 @@ done
 [[ "$ready" == on ]] || { cat "$TEST_TMP/bridge.log" "$TEST_TMP/http.err"; fail 'bridge did not become ready'; }
 http_port=$(head -n1 "$TEST_TMP/http_port")
 [[ "$http_port" =~ ^[0-9]+$ ]] || fail 'no local HTTP port'
-body=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
-    -U "browser:$token" --proxy-insecure "http://127.0.0.1:$http_port/payload.txt")
-[[ "$body" == nns-web-payload ]] || fail "tunnel body mismatch: $body"
+# Fresh bridge with no activity: not connected.
+if gateway_web_client_connected localgw browser 2>/dev/null; then
+    fail 'web client reported connected with no bridge activity'
+fi
+
+# No credentials and no session: the tunnel must be refused.
+if curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
+    "http://127.0.0.1:$http_port/payload.txt" >/dev/null 2>&1; then
+    fail 'bridge accepted a connection with no credentials'
+fi
+# A wrong Basic credential is also refused while no session exists.
 if curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
     -U "browser:wrong-token" --proxy-insecure \
     "http://127.0.0.1:$http_port/payload.txt" >/dev/null 2>&1; then
-    fail 'bridge accepted a wrong token'
+    fail 'bridge accepted a wrong Basic token'
 fi
+# Wrong bearer token is rejected.
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 --insecure --noproxy '*' \
+    -X POST "https://127.0.0.1:$port/register" -H 'Authorization: Bearer wrong')
+[[ "$code" == 403 ]] || { cat "$TEST_TMP/bridge.log"; fail "register with a wrong token returned $code"; }
+# Register a session for this IP (the browser flow).
+resp_headers=$(curl -sS --max-time 15 --insecure --noproxy '*' -i -X POST \
+    "https://127.0.0.1:$port/register" -H "Authorization: Bearer $token")
+grep -Fq '"ok": true' <<<"$resp_headers" || fail "register failed: $resp_headers"
+grep -Fqi 'access-control-allow-origin: *' <<<"$resp_headers" ||
+    fail 'register response lacks CORS headers'
+# CORS preflight for the extension's cross-origin endpoint calls.
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 --insecure --noproxy '*' \
+    -X OPTIONS "https://127.0.0.1:$port/register" \
+    -H 'Origin: chrome-extension://test' -H 'Access-Control-Request-Method: POST' \
+    -H 'Access-Control-Request-Headers: authorization')
+[[ "$code" == 204 ]] || fail "CORS preflight returned $code"
+preflight=$(curl -sSI --max-time 15 --insecure --noproxy '*' -X OPTIONS \
+    "https://127.0.0.1:$port/register" -H 'Origin: chrome-extension://test' \
+    -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: authorization')
+grep -Fqi 'access-control-allow-origin: *' <<<"$preflight" || fail 'preflight lacks ACAO'
+# The session alone now authorizes the tunnel (no Proxy-Authorization).
+body=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
+    "http://127.0.0.1:$http_port/payload.txt")
+[[ "$body" == nns-web-payload ]] || fail "session tunnel body mismatch: $body"
+# Health endpoint through the proxy (absolute-form over the TLS tunnel).
+health=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
+    "http://127.0.0.1:$port/healthz")
+[[ "$health" == nns-web-ok ]] || fail "healthz mismatch: $health"
+# Self-target CONNECT path (--proxytunnel forces CONNECT for http targets).
+health2=$(curl -fsS --max-time 15 --proxytunnel -i \
+    -x "https://127.0.0.1:$port" --proxy-insecure \
+    "http://127.0.0.1:$port/healthz")
+grep -Fq 'nns-web-ok' <<<"$health2" || fail "self-target healthz mismatch: $health2"
+grep -Fqi 'access-control-allow-origin: *' <<<"$health2" ||
+    fail 'self-target healthz lacks CORS headers'
+# Re-registration through the proxy (absolute-form POST over the TLS tunnel).
+resp2=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
+    -X POST "http://127.0.0.1:$port/register" -H "Authorization: Bearer $token")
+grep -Fq '"ok": true' <<<"$resp2" || fail "proxy-path register failed: $resp2"
+# The classic Basic credential still works as a fallback.
+body2=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
+    -U "browser:$token" --proxy-insecure "http://127.0.0.1:$http_port/payload.txt")
+[[ "$body2" == nns-web-payload ]] || fail "basic-auth tunnel body mismatch: $body2"
+# Bridge activity is recorded, so host-side connectivity reporting works.
+gateway_web_client_connected localgw browser || fail 'web client not connected after activity'
+state_file=$(gateway_web_client_state_file localgw browser)
+[[ -f "$state_file" ]] || fail 'bridge activity state file missing'
+[[ "$(cat "$state_file")" =~ ^[0-9]+$ ]] || fail 'bridge activity state file is not an epoch'
 kill "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 BRIDGE_PID=; HTTP_PID=

@@ -1816,6 +1816,7 @@ gateway_up() {
 
     release_lock "gateway-$gateway"
     log "Gateway '$gateway' data plane is ready through '$VIA_APP/$upstream_tun'."
+    gateway_web_units_restart "$gateway"
 }
 
 gateway_down() {
@@ -2848,6 +2849,15 @@ gateway_client_status() {
         current=${current%%,*}
         connected=yes
     fi
+    if [[ "$access" == web && "$status" == active ]]; then
+        # Web clients have no OpenVPN session; connectivity comes from the
+        # bridge's recorded activity (session refresh / authorized tunnels).
+        if gateway_web_client_connected "$gateway" "$client" 2>/dev/null; then
+            connected=yes
+        else
+            connected=no
+        fi
+    fi
     service=$(systemctl is-active "nns-gateway@${gateway}.service" 2>/dev/null || true)
     [[ -n "$service" ]] || service=unknown
     printf 'Client:            %s\nGateway:           %s\nBackend:           %s\n' \
@@ -2974,15 +2984,21 @@ gateway_external_client_records() {
         [[ -f "$dir/client.cfg" ]] || continue
         client=$(basename "$dir")
         gateway_client_load "$gateway" "$client" 2>/dev/null || continue
+        display_ip=-
+        connected=no
         current=''
         if [[ "${STATUS:-unknown}" == active ]]; then
-            current=${live_ips[$client]-}
-            display_ip=${current:-${FIXED_IP:--}}
-        else
-            display_ip=-
+            if [[ "${ACCESS:-openvpn}" == web ]]; then
+                # Web clients never open an OpenVPN session: connectivity is
+                # reported from the bridge's recorded activity instead.
+                gateway_web_client_connected "$gateway" "$client" 2>/dev/null &&
+                    connected=yes
+            else
+                current=${live_ips[$client]-}
+                display_ip=${current:-${FIXED_IP:--}}
+                [[ -z "$current" ]] || connected=yes
+            fi
         fi
-        connected=no
-        [[ -z "$current" ]] || connected=yes
         printf 'CLIENT|%s|%s|%s|%s|%s|%s|%s\n' \
             "$client" "${STATUS:-unknown}" "$gateway" "$endpoint" \
             "$display_ip" "$connected" "$source"
