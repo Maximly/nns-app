@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.4.143 token when assembling install_linux. An unsubstituted value
+# 2.4.145 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.4.143"
+_nns_version="2.4.145"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -11651,15 +11651,20 @@ web_proxy_exec() {
         <<'PY_NNS_WEB_PROXY'
 """nns-app web client bridge: HTTPS CONNECT proxy with token auth.
 
-Tunnels authenticate per connection with the client credential (Basic
-proxy auth), never by source IP: users sharing a NAT/CGNAT address must not
-inherit another browser's access. The bridge's own endpoints
-(POST /register with the bearer token, GET /healthz) are reachable
-origin-form over the proxy TLS or through a self-target CONNECT.
+The dialog-free browser flow registers a short-lived session (POST
+/register with the bearer token) that authorizes tunnels from the
+registering client IP; the classic Basic proxy credential remains accepted
+for non-browser clients and as a fallback. Sessions are IP-scoped —
+devices behind the same NAT/CGNAT share an active session — an accepted,
+documented product tradeoff.
 
-/healthz is an end-to-end probe: it answers 200 only after the bridge can
-open a marked egress connection to the configured canary, so a healthy
-answer proves the browser-to-gateway path AND the gateway's exit.
+The bridge's own endpoints: POST /register (bearer) and GET /healthz.
+The direct (origin-form) /healthz requires the bearer token so external
+callers cannot trigger upstream connections; the tunneled form is already
+credential-gated by the proxy auth above. /healthz is an end-to-end probe:
+it answers 200 only after the bridge can open a marked egress connection
+to the configured canary, complete a TLS handshake, and receive an HTTP
+response.
 
 Egress: when a mark is given (VPN-backed gateway), every upstream socket is
 marked with SO_MARK before connect so the gateway's fwmark policy rule routes
@@ -11874,17 +11879,34 @@ def connect_target(target, timeout=15):
 
 
 def health_probe():
-    """End-to-end probe: 200 only when the marked egress can reach the canary."""
+    """End-to-end probe: marked egress connect + TLS handshake + one HTTP
+    exchange against the canary. 200 only when the whole chain succeeds."""
+    upstream = None
     try:
         upstream = connect_target(canary.encode("utf-8"), timeout=8)
-        try:
-            upstream.close()
-        except OSError:
-            pass
+        host = canary.split(":", 1)[0]
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with context.wrap_socket(upstream, server_hostname=host) as tls_sock:
+            upstream = None  # owned by the TLS wrapper now
+            tls_sock.settimeout(8)
+            tls_sock.sendall(
+                b"GET / HTTP/1.0\r\nHost: " + host.encode("utf-8") + b"\r\n\r\n"
+            )
+            data = tls_sock.recv(64)
+            if not data:
+                raise OSError("no HTTP response from canary")
         return b"nns-web-ok", True
     except Exception as exc:
         log("health egress probe failed: %s" % (exc,))
         return b"nns-web-egress-failed", False
+    finally:
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
 
 
 def send_health_response(tls_conn):
@@ -11967,10 +11989,12 @@ def handle(tls_conn):
         # Absolute-form requests to the bridge's own endpoints (curl sends
         # these for http:// targets through an HTTPS proxy) normalize to
         # origin-form so the /healthz and /register branches below match.
+        normalized_from_absolute = False
         if target.startswith(b"http://"):
             authority, _, inner_path = target[len(b"http://"):].partition(b"/")
             if authority == public_host.encode("utf-8") + b":" + str(port).encode("utf-8"):
                 target = (b"/" + inner_path) if inner_path else b"/"
+                normalized_from_absolute = True
 
         # CORS preflight for the extension's cross-origin endpoint calls.
         if method == b"OPTIONS":
@@ -11980,14 +12004,23 @@ def handle(tls_conn):
             )
             return
 
-        # Origin-form registration and liveness probe: the extension calls
-        # these directly (https, before the proxy is set) or through the
-        # proxy (curl absolute-form / Chrome CONNECT self-target).
+        # Endpoint authorization: direct origin-form requests must carry
+        # the bearer token (external callers must not trigger upstream
+        # connections); tunneled absolute-form requests are covered by the
+        # tunnel authorization (client credential or registered session).
+        if normalized_from_absolute:
+            endpoint_ok = check_auth(head) or session_valid(peer_ip)
+        else:
+            endpoint_ok = check_bearer(head)
+
         if method == b"GET" and target == b"/healthz":
-            send_health_response(tls_conn)
+            if endpoint_ok:
+                send_health_response(tls_conn)
+            else:
+                tls_conn.sendall(RESP_403)
             return
         if method == b"POST" and target == b"/register":
-            if check_bearer(head):
+            if endpoint_ok:
                 session_register(peer_ip)
                 send_json_response(tls_conn, b"HTTP/1.1 200 OK",
                                    {"ok": True, "expires_in": SESSION_TTL})

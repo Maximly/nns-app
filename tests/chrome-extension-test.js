@@ -41,8 +41,15 @@ function makeChrome() {
     value: null,
     setCalls: 0,
     clearCalls: 0,
+    setFail: false,
   };
-  const webrtc = { value: "default", setCalls: 0, clearCalls: 0 };
+  const webrtc = {
+    value: "default",
+    levelOfControl: "controllable_by_this_extension",
+    setCalls: 0,
+    clearCalls: 0,
+    setFail: false,
+  };
   const alarms = {};
   const badge = { text: "", color: "" };
 
@@ -73,6 +80,7 @@ function makeChrome() {
     proxy: {
       settings: {
         async set(detail) {
+          if (proxy.setFail) throw new Error("controlled by another extension");
           proxy.setCalls += 1;
           proxy.levelOfControl = "controlled_by_this_extension";
           proxy.value = detail.value;
@@ -96,15 +104,18 @@ function makeChrome() {
       network: {
         webRTCIPHandlingPolicy: {
           async get() {
-            return { value: webrtc.value };
+            return { value: webrtc.value, levelOfControl: webrtc.levelOfControl };
           },
           async set(detail) {
+            if (webrtc.setFail) throw new Error("policy controlled by policy");
             webrtc.setCalls += 1;
             webrtc.value = detail.value;
+            webrtc.levelOfControl = "controlled_by_this_extension";
           },
           async clear() {
             webrtc.clearCalls += 1;
             webrtc.value = "default";
+            webrtc.levelOfControl = "controllable_by_this_extension";
           },
         },
       },
@@ -153,7 +164,14 @@ const PROFILE = {
   generation: 1,
   ca: "",
 };
-const PROFILE2 = { ...PROFILE, id: "gw/other", name: "gw/other", token: "tok2" };
+const PROFILE2 = {
+  ...PROFILE,
+  id: "gw/other",
+  name: "gw/other",
+  host: "127.0.0.2",
+  port: 45001,
+  token: "tok2",
+};
 
 async function scenario(name, fn) {
   const m = makeChrome();
@@ -267,9 +285,10 @@ async function main() {
     });
     await send(m.listeners, "connect");
     assert(m.state.connectedId === PROFILE.id, "connectedId wrong");
-    await m.chrome.storage.local.set({ selectedId: PROFILE2.id });
+    await send(m.listeners, "selectProfile", { id: PROFILE2.id });
     await new Promise((r) => setTimeout(r, 20));
     assert(m.state.connectedId === PROFILE.id, "selection change moved the connection");
+    assert(m.state.selectedId === PROFILE2.id, "selection not recorded");
     assert(m.proxy.value.rules.singleProxy.host === "127.0.0.1", "proxy changed on selection");
   });
 
@@ -377,6 +396,80 @@ async function main() {
     assert(m.state.degraded === true, "auth failure not marked degraded");
     assert(m.state.needsLogin === true, "needsLogin not set on registration failure");
     assert(m.state.errorCode === "auth", "wrong classification: " + m.state.errorCode);
+  });
+
+  // 11. Proxy ownership conflict: failed apply must reconcile state honestly.
+  await scenario("proxy ownership conflict reconciles", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    m.proxy.setFail = true;
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    const resp = await send(m.listeners, "connect");
+    assert(resp.ok === false, "connect should have failed");
+    assert(m.state.connected === false, "claimed connected without a proxy");
+    assert(m.state.connecting === false, "stuck connecting");
+    assert(m.state.errorCode === "proxy", "wrong classification: " + m.state.errorCode);
+    assert(m.proxy.value === null, "phantom proxy recorded");
+  });
+
+  // 12. Gateway switch: the target's registration token goes over https to
+  // the TARGET bridge (end-to-end TLS through the old proxy), never via a
+  // plaintext http request the old gateway could read.
+  await scenario("gateway switch registers via https to target", async (m, ctx) => {
+    const registerUrls = [];
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/register")) {
+        registerUrls.push(url);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({
+      profiles: [PROFILE, PROFILE2],
+      selectedId: PROFILE.id,
+    });
+    await send(m.listeners, "connect"); // connected to PROFILE
+    await send(m.listeners, "selectProfile", { id: PROFILE2.id });
+    await send(m.listeners, "connect"); // switch to PROFILE2
+    assert(m.state.connectedId === PROFILE2.id, "switch did not connect B");
+    assert(m.proxy.value.rules.singleProxy.port === 45001, "proxy not switched to B");
+    const switchUrl = registerUrls[registerUrls.length - 1];
+    assert(switchUrl.startsWith("https://127.0.0.2:45001/register"),
+      "switch registration must be https to the target bridge, got " + switchUrl);
+    assert(registerUrls[0].startsWith("https://127.0.0.1:45000/register"),
+      "fresh registration should be direct https, got " + registerUrls[0]);
+  });
+
+  // 13. WebRTC leak-guard failure must be reported, not swallowed.
+  await scenario("webrtc failure reported", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    m.webrtc.setFail = true;
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    assert(m.state.connected === true, "not connected");
+    assert(m.state.webrtcOk === false, "webrtc failure not recorded");
+  });
+
+  // 14. Removing the connected profile disconnects first (no dangling proxy).
+  await scenario("connected profile removal disconnects first", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    const resp = await send(m.listeners, "removeProfile", { id: PROFILE.id });
+    assert(resp.ok, "removal failed: " + JSON.stringify(resp));
+    assert(m.state.connected === false, "still connected after removal");
+    assert(m.proxy.value === null, "proxy still configured after removal");
+    assert(m.state.profiles.length === 0, "profile not removed");
+    assert(m.state.selectedId === null, "selectedId not cleared");
   });
 
   console.log("Chrome extension state-machine regression tests passed.");

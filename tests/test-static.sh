@@ -202,6 +202,34 @@ grep -Fq 'proxyIsOurs' "$ROOT/chrome/background.js" || {
     echo 'transactional proxy/state reconciliation missing' >&2
     exit 1
 }
+grep -Fq 'proxyMatches' "$ROOT/chrome/background.js" || {
+    echo 'proxy endpoint verification missing' >&2
+    exit 1
+}
+grep -Fq 'the current proxy merely carries the opaque TLS tunnel' "$ROOT/chrome/background.js" || {
+    echo 'gateway-switch registration must stay TLS-protected to the target' >&2
+    exit 1
+}
+grep -Fq 'webRTCIPHandlingPolicy.get' "$ROOT/chrome/background.js" || {
+    echo 'webrtc leak guard verification missing' >&2
+    exit 1
+}
+grep -Fq 'removeProfile' "$ROOT/chrome/background.js" || {
+    echo 'profile removal is not serialized through the operation queue' >&2
+    exit 1
+}
+grep -Fq 'importProfile' "$ROOT/chrome/background.js" || {
+    echo 'profile import is not serialized through the operation queue' >&2
+    exit 1
+}
+grep -Fq 'check_bearer(head)' "$INSTALLER" || {
+    echo 'direct healthz is not credential-gated (external probe abuse)' >&2
+    exit 1
+}
+grep -Fq 'wrap_socket(upstream' "$INSTALLER" || {
+    echo 'health probe does not verify TLS/HTTP reachability' >&2
+    exit 1
+}
 grep -Fq 'disconnect' "$ROOT/chrome/popup.js" || {
     echo 'popup does not disconnect before removing a connected profile' >&2
     exit 1

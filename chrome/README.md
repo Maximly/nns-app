@@ -51,14 +51,18 @@ proxy certificate, so trust must come from the OS store.
 
 On Connect the extension first registers a short-lived session at the
 bridge (`POST /register` with the bundle token), then enables the proxy and
-verifies it end to end: the bridge's `/healthz` answers 200 only after it
-can open a connection through the gateway's exit itself, so the popup
-distinguishes bridge reachability, authentication, and upstream failures.
-The badge shows `ON` only after that verification passes. A periodic alarm
-(5 minutes) refreshes the session and self-heals: if the bridge goes down
-the badge shows `!` while the proxy stays configured (fail-closed), and it
-flips back to `ON` by itself when the bridge returns. The proxy is cleared
-only by an explicit Disconnect.
+verifies it end to end: the extension confirms Chrome applied the exact
+requested endpoint, and the bridge's `/healthz` answers 200 only after its
+own marked egress probe (TCP connect + TLS handshake + HTTP exchange
+against a canary) succeeds. The direct healthz form requires the bearer
+token so external callers cannot trigger upstream connections; the
+tunneled form is credential-gated by the tunnel auth. The badge shows
+`ON` only after that verification passes. A periodic alarm (5 minutes)
+refreshes the session and self-heals: if the bridge goes down the badge
+shows `!` while the proxy stays configured (fail-closed), and it flips
+back to `ON` by itself when the bridge returns. The proxy is cleared only
+by an explicit Disconnect. The WebRTC leak guard is verified after being
+set; if another extension or policy blocks it, the popup warns explicitly.
 
 Because the bridge accepts the registered client IP, Chrome never sees a
 `407` and no proxy login dialog appears. Security tradeoff (accepted

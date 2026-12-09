@@ -59,9 +59,18 @@ Highlights are grouped by major release series. Individual patch and minor relea
   the non-browser fallback). Sessions are IP-scoped — devices behind the
   same NAT/CGNAT share an active session — an accepted product tradeoff
   documented in the README; `rotate`/`revoke` invalidate sessions via the
-  bridge restart. `/healthz` became an end-to-end probe
-  (it answers 200 only after a marked egress connect to a canary
-  succeeds), so the extension distinguishes bridge reachability,
+  bridge restart. The state machine serializes every operation (connect,
+  disconnect, recovery, profile selection/import/removal, startup
+  migration) with a generation token issued when a task starts, records
+  `connected` only after the verified proxy is applied and completes the
+  transition only after the end-to-end probe passes, verifies that Chrome
+  applied the exact requested proxy endpoint, protects the bundle token
+  during gateway switches (registration rides the end-to-end TLS tunnel to
+  the target bridge), and reports WebRTC leak-guard failures instead of
+  swallowing them. `/healthz` became an end-to-end probe: the direct form
+  requires the bearer token, and it answers 200 only after a marked
+  egress TCP connect, TLS handshake, and HTTP exchange against the
+  canary succeed, so the extension distinguishes bridge reachability,
   authentication, and upstream failure, and the extension state machine
   was rebuilt: connection state is transactional (never Disconnected while
   a proxy is set), the selected profile is separate from the connected

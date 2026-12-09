@@ -37,12 +37,13 @@ function statusText(state) {
     return `Bridge blocked \u00b7 ${connected.host}:${connected.port}\n${hint}`;
   }
   if (state.connected) {
+    const guard = state.webrtcOk ? "" : `\nWarning: ${state.lastError || "WebRTC leak guard is not in effect \u2014 your real IP may leak."}`;
     const line = `Connected \u2192 ${connected.host}:${connected.port} (generation ${connected.generation})`;
     const note =
       state.selectedId === state.connectedId
         ? "\nBrowser traffic only; other applications are unaffected."
         : `\nSelected profile ${selected.name} is not connected yet \u2014 press Connect to switch.`;
-    return line + note;
+    return line + note + guard;
   }
   return `Disconnected \u00b7 ${selected.host}:${selected.port}\n` +
     "Browser traffic only; other applications are unaffected.";
@@ -64,10 +65,13 @@ async function load() {
 
   const selected = findProfile(profiles, state.selectedId);
   const connected = findProfile(profiles, state.connectedId);
+  // The proxy login dialog (if it ever appears) authenticates against the
+  // CONNECTED bridge, so show and copy the connected profile's credential.
+  const credential = connected || selected;
   $("dot").classList.toggle("on", Boolean(state.connected && !state.degraded));
   $("status").textContent = statusText(state);
-  $("user").textContent = connected ? connected.username : selected ? selected.username : "\u2014";
-  $("copy").disabled = !selected;
+  $("user").textContent = credential ? credential.username : "\u2014";
+  $("copy").disabled = !credential;
   $("connect").textContent =
     state.connected && state.selectedId !== state.connectedId
       ? "Switch to selected"
@@ -84,7 +88,7 @@ async function load() {
     activate.textContent = p.name;
     activate.addEventListener("click", async (event) => {
       event.preventDefault();
-      await chrome.storage.local.set({ selectedId: p.id });
+      await chrome.runtime.sendMessage({ type: "selectProfile", id: p.id });
       await load();
     });
 
@@ -93,25 +97,8 @@ async function load() {
     remove.textContent = "remove";
     remove.addEventListener("click", async (event) => {
       event.preventDefault();
-      const current = await chrome.runtime.sendMessage({ type: "state" });
-      // A connected profile is removed only after a controlled disconnect:
-      // never delete the configuration a live proxy depends on.
-      if (current.connected && p.id === current.connectedId) {
-        const result = await chrome.runtime.sendMessage({ type: "disconnect" });
-        if (!result.ok) {
-          $("status").textContent = `Cannot remove connected profile: ${result.error}`;
-          return;
-        }
-      }
-      const after = await chrome.runtime.sendMessage({ type: "state" });
-      const rest = (after.profiles || []).filter((x) => x.id !== p.id);
-      const nextSelected =
-        after.selectedId === p.id ? (rest.length ? rest[0].id : null) : after.selectedId;
-      await chrome.storage.local.set({
-        profiles: rest,
-        selectedId: nextSelected,
-        connectedId: after.connectedId === p.id ? null : after.connectedId,
-      });
+      const result = await chrome.runtime.sendMessage({ type: "removeProfile", id: p.id });
+      if (!result.ok) $("status").textContent = `Cannot remove profile: ${result.error}`;
       await load();
     });
 
@@ -123,7 +110,11 @@ async function load() {
 }
 
 $("profile").addEventListener("change", async () => {
-  await chrome.storage.local.set({ selectedId: $("profile").value || null });
+  const result = await chrome.runtime.sendMessage({
+    type: "selectProfile",
+    id: $("profile").value || null,
+  });
+  if (!result.ok) $("status").textContent = `Error: ${result.error}`;
   await load();
 });
 
@@ -164,16 +155,20 @@ $("file").addEventListener("change", async (event) => {
     generation: data.generation ?? 1,
     ca: data.ca ?? "",
   };
-  const state = await chrome.runtime.sendMessage({ type: "state" });
-  const rest = (state.profiles || []).filter((p) => p.id !== profile.id);
-  await chrome.storage.local.set({ profiles: [...rest, profile], selectedId: profile.id });
+  const result = await chrome.runtime.sendMessage({ type: "importProfile", profile });
+  if (!result.ok) {
+    $("status").textContent = `Import failed: ${result.error}`;
+    return;
+  }
   await load();
   $("status").textContent = `Imported ${profile.name}; press Connect.`;
 });
 
 $("copy").addEventListener("click", async () => {
   const state = await chrome.runtime.sendMessage({ type: "state" });
-  const profile = findProfile(state.profiles, state.selectedId);
+  const profile =
+    findProfile(state.profiles, state.connectedId) ||
+    findProfile(state.profiles, state.selectedId);
   if (!profile) return;
   await navigator.clipboard.writeText(profile.token);
   $("status").textContent = "Token copied to clipboard.";

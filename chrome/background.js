@@ -6,14 +6,19 @@
 //   connected   — the proxy is configured by this extension
 //   connecting  — an operation is in flight
 //   degraded    — connected, but the last verification failed (fail-closed)
+//   needsLogin  — session registration failed (Basic dialog fallback)
+//   webrtcOk    — the WebRTC leak guard is verified to be in effect
 //   errorCode   — tcp|tls|auth|tunnel|proxy classification for the popup
 //
 // Invariants:
 //   - The proxy is cleared ONLY by an explicit disconnect().
 //   - "Disconnected" is never displayed while the proxy is configured.
-//   - All operations run serialized through runExclusive() with a
-//     generation counter that discards stale results.
-//   - Recovery/verification always uses connectedId, never the selection.
+//   - "Connected" is never reported until the end-to-end probe passes.
+//   - All state-mutating operations (connect, disconnect, recovery, profile
+//     selection/import/removal, startup migration) run serialized through
+//     runExclusive() with a generation counter that is incremented when a
+//     task STARTS, so an already-running task is never invalidated by a
+//     merely queued one.
 "use strict";
 
 const WEBRTC_POLICY = "disable_non_proxied_udp";
@@ -35,18 +40,25 @@ const GUIDANCE = {
   tunnel: "The bridge accepted the connection but its egress through the " +
     "gateway's exit is failing (upstream tunnel down or data plane broken " +
     "on the gateway). Check the gateway's upstream app and data plane.",
-  proxy: "Chrome could not apply the proxy configuration (usually another " +
-    "proxy extension holds control; disable it in chrome://extensions).",
+  proxy: "Chrome could not apply the requested proxy configuration " +
+    "(usually another proxy extension holds control; disable it in " +
+    "chrome://extensions).",
+  webrtc: "The WebRTC leak guard could not be verified \u2014 your real IP " +
+    "may leak around the tunnel. Disable other extensions that control " +
+    "privacy settings or disconnect.",
 };
 
 let opChain = Promise.resolve();
 let generation = 0;
 
-// Serialize every state-mutating operation and hand out a generation token;
-// a task must not write state after a newer operation has started.
+// Serialize every state-mutating operation. The generation token is issued
+// when the task STARTS (not when it is queued): a running task is never
+// invalidated by operations that have not begun yet.
 function runExclusive(task) {
-  const gen = ++generation;
-  const run = opChain.then(() => task(gen));
+  const run = opChain.then(async () => {
+    const gen = ++generation;
+    return task(gen);
+  });
   opChain = run.catch(() => {});
   return run;
 }
@@ -60,6 +72,7 @@ function getState() {
     connecting: false,
     degraded: false,
     needsLogin: false,
+    webrtcOk: true,
     errorCode: "",
     lastError: "",
   });
@@ -94,6 +107,26 @@ async function proxyIsOurs() {
   }
 }
 
+// Ownership alone is not enough: the applied configuration must be OUR
+// profile's endpoint, or traffic is protected by the wrong gateway.
+async function proxyMatches(profile) {
+  try {
+    const current = await chrome.proxy.settings.get({});
+    if (current.levelOfControl !== "controlled_by_this_extension") return false;
+    const value = current.value || {};
+    if (value.mode !== "fixed_servers") return false;
+    const single = (value.rules && value.rules.singleProxy) || null;
+    return Boolean(
+      single &&
+      single.scheme === "https" &&
+      single.host === profile.host &&
+      single.port === profile.port
+    );
+  } catch (error) {
+    return false;
+  }
+}
+
 function classifyProxyError(details) {
   const reason = (details && (details.error || details.details)) || "";
   if (reason.includes("CERTIFICATE")) {
@@ -120,8 +153,10 @@ async function fetchJson(url, options = {}) {
 
 // Register a short-lived bridge session for this client IP with the bundle
 // token: tunnels from this IP are then accepted without a login dialog.
-// Runs directly (https, before the proxy is enabled) or through the proxy
-// (http inside the TLS tunnel, via the bridge's self-target endpoint).
+// Runs directly (https, no proxy configured) or over the proxy — in the
+// latter case the request is an end-to-end TLS tunnel to the bridge, so
+// the bearer token is visible only to the intended bridge, never to the
+// gateway currently carrying the tunnel.
 async function registerSession(profile, scheme = "https") {
   try {
     const response = await fetchJson(
@@ -141,8 +176,8 @@ async function registerSession(profile, scheme = "https") {
 }
 
 // End-to-end verification through the tunnel: the bridge's /healthz only
-// answers 200 after ITS marked egress can reach the canary, so the outcome
-// classifies bridge reachability, authentication, and upstream health.
+// answers 200 after its own marked egress probe (TCP + TLS + HTTP against
+// a canary) succeeds.
 async function healthCheck(profile) {
   try {
     const response = await fetchJson(
@@ -185,35 +220,39 @@ async function refreshBadge() {
   }
 }
 
-// Transactional connect. The proxy is configured first; every later step
-// only annotates state. On failure the state is reconciled with the REAL
-// proxy configuration, so Disconnected is never shown while a proxy is set.
+// Transactional connect. The proxy is configured and VERIFIED first; only
+// then is the connection recorded, and only after the end-to-end probe
+// passes is the operation reported as completed. On failure the state is
+// reconciled with the REAL proxy configuration.
 async function connectTask(gen) {
   const state = await getState();
   const profile = findProfile(state, state.selectedId);
   if (!profile) throw new Error("Select a profile first.");
   const wasConnected = Boolean(state.connected);
   const wasId = state.connectedId;
+  const switching = wasConnected && profile.id !== wasId;
 
   await chrome.storage.local.set({
     connecting: true,
     degraded: false,
+    needsLogin: false,
+    webrtcOk: true,
     errorCode: "",
     lastError: "",
   });
   await refreshBadge();
 
-  let registered = false;
   try {
-    if (wasConnected) {
-      // Reconnecting while connected: the proxy stays in place the whole
-      // time (fail-closed, no leak window) — register through the tunnel.
+    let registered = false;
+    if (wasConnected && !switching) {
+      // Same-profile reconnect: the proxy stays in place the whole time
+      // (fail-closed, no leak window) — register through the tunnel.
       registered = await registerSession(profile, "http");
     } else {
-      // Fresh connect: registration must reach the bridge directly. Clear
-      // only a proxy WE still own (a stale one from an unclean shutdown);
-      // anything else is another extension's setting and is left alone.
-      if (await proxyIsOurs()) {
+      // Fresh connect or gateway switch: register over end-to-end TLS to
+      // the intended bridge. When switching, the current proxy merely
+      // carries the opaque TLS tunnel and never sees the bearer token.
+      if (!wasConnected && (await proxyIsOurs())) {
         try {
           await chrome.proxy.settings.clear({ scope: "regular" });
         } catch (error) {
@@ -222,15 +261,59 @@ async function connectTask(gen) {
       }
       registered = await registerSession(profile, "https");
     }
+
     await setProxy(profile);
-  } catch (error) {
+    const applied = await proxyMatches(profile);
+    if (!applied) {
+      throw new Error("proxy-mismatch");
+    }
+
+    // The verified proxy is applied: record it immediately (fail-closed
+    // bookkeeping), but stay in the connecting state until the probe.
+    await chrome.storage.local.set({
+      connected: true,
+      connectedId: profile.id,
+    });
+
+    let webrtcOk = true;
+    try {
+      await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
+      const current = await chrome.privacy.network.webRTCIPHandlingPolicy.get({});
+      webrtcOk =
+        current.levelOfControl === "controlled_by_this_extension" &&
+        current.value === WEBRTC_POLICY;
+    } catch (error) {
+      webrtcOk = false;
+    }
+
+    await chrome.alarms.create(RECOVER_ALARM, {
+      periodInMinutes: RECOVER_PERIOD_MINUTES,
+    });
+
+    const probe = await healthCheck(profile);
     if (gen !== generation) return;
-    const applied = await proxyIsOurs();
     await chrome.storage.local.set({
       connecting: false,
-      connected: applied ? true : wasConnected,
+      degraded: !probe.ok,
+      needsLogin: !registered,
+      webrtcOk,
+      errorCode: probe.code || "",
+      lastError: !probe.ok && !registered && probe.code === "auth"
+        ? GUIDANCE.auth
+        : probe.ok
+          ? ""
+          : probe.text,
+    });
+    await refreshBadge();
+  } catch (error) {
+    if (gen !== generation) return;
+    const applied = await proxyMatches(profile);
+    await chrome.storage.local.set({
+      connecting: false,
+      connected: applied,
       connectedId: applied ? profile.id : wasId,
       degraded: applied,
+      webrtcOk: false,
       errorCode: applied ? "tunnel" : "proxy",
       lastError: applied
         ? GUIDANCE.tunnel
@@ -239,37 +322,6 @@ async function connectTask(gen) {
     await refreshBadge();
     throw error;
   }
-  if (gen !== generation) return;
-
-  // The proxy is applied: from here on the extension is connected, and no
-  // path below may claim otherwise.
-  await chrome.storage.local.set({
-    connected: true,
-    connectedId: profile.id,
-    connecting: false,
-  });
-  try {
-    await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
-  } catch (error) {
-    // Leak guard is best-effort; connectivity bookkeeping continues.
-  }
-  await chrome.alarms.create(RECOVER_ALARM, {
-    periodInMinutes: RECOVER_PERIOD_MINUTES,
-  });
-
-  const probe = await healthCheck(profile);
-  if (gen !== generation) return;
-  await chrome.storage.local.set({
-    degraded: !probe.ok,
-    needsLogin: !registered,
-    errorCode: probe.code || "",
-    lastError: !probe.ok && !registered && probe.code === "auth"
-      ? GUIDANCE.auth
-      : probe.ok
-        ? ""
-        : probe.text,
-  });
-  await refreshBadge();
 }
 
 // The ONLY place the proxy is cleared. Direct Internet access returns only
@@ -289,6 +341,8 @@ async function disconnectTask() {
     connecting: false,
     connectedId: null,
     degraded: false,
+    needsLogin: false,
+    webrtcOk: true,
     errorCode: "",
     lastError: "",
   });
@@ -296,8 +350,7 @@ async function disconnectTask() {
 }
 
 // Periodic verification + self-heal. Uses connectedId (never the selection)
-// and never touches the proxy: a broken bridge keeps traffic blocked, not
-// leaked, until the user disconnects or the bridge returns.
+// and never touches the proxy.
 async function recoverTask(gen) {
   const state = await getState();
   const profile = findProfile(state, state.connectedId);
@@ -316,6 +369,42 @@ async function recoverTask(gen) {
         : probe.text,
   });
   await refreshBadge();
+}
+
+// Serialized profile operations (review: selection/import/removal must not
+// race connection and recovery tasks).
+async function selectProfileTask(gen, id) {
+  const state = await getState();
+  if (id !== null && !findProfile(state, id)) throw new Error("Unknown profile.");
+  await chrome.storage.local.set({ selectedId: id });
+}
+
+async function importProfileTask(gen, profile) {
+  const state = await getState();
+  const rest = (state.profiles || []).filter((p) => p.id !== profile.id);
+  await chrome.storage.local.set({
+    profiles: [...rest, profile],
+    selectedId: profile.id,
+  });
+}
+
+async function removeProfileTask(gen, id) {
+  const state = await getState();
+  if (!findProfile(state, id)) throw new Error("Unknown profile.");
+  // A connected profile is removed only after a controlled disconnect:
+  // never delete the configuration a live proxy depends on.
+  if (state.connected && id === state.connectedId) {
+    await disconnectTask();
+  }
+  const after = await getState();
+  const rest = (after.profiles || []).filter((p) => p.id !== id);
+  const nextSelected =
+    after.selectedId === id ? (rest.length ? rest[0].id : null) : after.selectedId;
+  await chrome.storage.local.set({
+    profiles: rest,
+    selectedId: nextSelected,
+    connectedId: after.connectedId === id ? null : after.connectedId,
+  });
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -337,6 +426,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         break;
       case "state":
         sendResponse(await getState());
+        break;
+      case "selectProfile":
+        await runExclusive((gen) => selectProfileTask(gen, message.id));
+        sendResponse({ ok: true });
+        break;
+      case "importProfile":
+        await runExclusive((gen) => importProfileTask(gen, message.profile));
+        sendResponse({ ok: true });
+        break;
+      case "removeProfile":
+        await runExclusive((gen) => removeProfileTask(gen, message.id));
+        sendResponse({ ok: true });
         break;
       default:
         sendResponse({ ok: false, error: "unknown message" });
@@ -385,6 +486,19 @@ chrome.proxy.onProxyError.addListener((details) => {
   }).catch(() => {});
 });
 
+// Migrate state written by pre-2.4.137 builds (activeId / connected): the
+// selected/connected profile split replaced the single activeId key.
+async function migrateLegacyState() {
+  const state = await getState();
+  if (state.selectedId !== null) return;
+  const legacy = await chrome.storage.local.get({ activeId: null });
+  if (!legacy.activeId) return;
+  const patch = { selectedId: legacy.activeId };
+  if (state.connected) patch.connectedId = legacy.activeId;
+  await chrome.storage.local.set(patch);
+  await chrome.storage.local.remove("activeId");
+}
+
 // The install_chrome sideloader copies a .nnsweb bundle into the unpacked
 // extension directory as preload.json. Import it automatically so a
 // fresh install needs no manual bundle import in the popup.
@@ -417,30 +531,13 @@ async function importPreload() {
     generation: data.generation ?? 1,
     ca: data.ca ?? "",
   };
-  const state = await getState();
-  const existing = (state.profiles || []).find((p) => p.id === profile.id);
-  if (existing && existing.token === profile.token) return; // already imported
-  const rest = (state.profiles || []).filter((p) => p.id !== profile.id);
-  const selectedId = state.selectedId || profile.id;
-  await chrome.storage.local.set({ profiles: [...rest, profile], selectedId });
-  await refreshBadge();
-}
-
-// Migrate state written by pre-2.4.137 builds (activeId / connected): the
-// selected/connected profile split replaced the single activeId key.
-async function migrateLegacyState() {
-  const state = await getState();
-  if (state.selectedId !== null) return;
-  const legacy = await chrome.storage.local.get({ activeId: null });
-  if (!legacy.activeId) return;
-  const patch = { selectedId: legacy.activeId };
-  if (state.connected) patch.connectedId = legacy.activeId;
-  await chrome.storage.local.set(patch);
-  await chrome.storage.local.remove("activeId");
+  runExclusive((gen) => importProfileTask(gen, profile)).catch(() => {});
 }
 
 (async () => {
-  await migrateLegacyState();
-  await importPreload();
+  runExclusive(async (gen) => {
+    await migrateLegacyState();
+    await importPreload();
+  }).catch(() => {});
   await refreshBadge();
 })();

@@ -360,10 +360,14 @@ token=$(client_cfg_value localgw browser WEB_TOKEN)
 port=$(client_cfg_value localgw browser WEB_PORT)
 mkdir -p "$(gateway_runtime_dir localgw)"
 : >"$TEST_TMP/http_port"
-python3 - "$TEST_TMP" >"$TEST_TMP/http_port" 2>"$TEST_TMP/http.err" <<'PY_HTTP' &
+python3 - "$TEST_TMP" \
+    "$(gateway_web_dir localgw)/web.crt" "$(gateway_web_dir localgw)/web.key" \
+    >"$TEST_TMP/http_port" 2>"$TEST_TMP/http.err" <<'PY_HTTP' &
 import http.server
 import os
+import ssl
 import sys
+import threading
 os.chdir(sys.argv[1])
 with open("payload.txt", "w", encoding="utf-8") as fh:
     fh.write("nns-web-payload\n")
@@ -372,20 +376,28 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
-print(srv.server_address[1], flush=True)
-srv.serve_forever()
+plain = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+tls = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
+threading.Thread(target=plain.serve_forever, daemon=True).start()
+print("%d %d" % (plain.server_address[1], tls.server_address[1]), flush=True)
+tls.serve_forever()
 PY_HTTP
 HTTP_PID=$!
 for _ in $(seq 1 100); do
     [[ -s "$TEST_TMP/http_port" ]] && break
     sleep 0.1
 done
-http_port=$(head -n1 "$TEST_TMP/http_port")
-[[ "$http_port" =~ ^[0-9]+$ ]] || fail 'no local HTTP port'
-# The egress canary is the local HTTP server, so the end-to-end health
-# probe is exercised deterministically without external Internet access.
-printf 'WEB_CANARY="127.0.0.1:%s"\n' "$http_port" \
+http_port=$(awk '{print $1}' "$TEST_TMP/http_port")
+tls_port=$(awk '{print $2}' "$TEST_TMP/http_port")
+[[ "$http_port" =~ ^[0-9]+$ && "$tls_port" =~ ^[0-9]+$ ]] ||
+    fail 'no local HTTP/TLS port'
+# The egress canary is the local TLS server, so the end-to-end probe
+# (marked connect + TLS handshake + HTTP exchange) is exercised
+# deterministically without external Internet access.
+printf 'WEB_CANARY="127.0.0.1:%s"\n' "$tls_port" \
     >>"$(gateway_client_dir localgw browser)/client.cfg"
 : >"$TEST_TMP/bridge.log"
 ( web_proxy_exec localgw.browser ) >"$TEST_TMP/bridge.log" 2>&1 &
