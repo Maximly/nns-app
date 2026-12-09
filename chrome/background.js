@@ -118,6 +118,7 @@ async function connect() {
   const state = await getState();
   const profile = (state.profiles || []).find((p) => p.id === state.activeId);
   if (!profile) throw new Error("Select a profile first.");
+  const wasConnected = Boolean(state.connected);
 
   // Capture the policy to restore later; persist it so a service-worker
   // restart cannot lose it.
@@ -127,44 +128,63 @@ async function connect() {
     await chrome.storage.local.set({ previousWebRTC: current.value || "default" });
   }
 
-  // Registration must reach the bridge directly, so start from a cleared proxy.
   try {
-    await chrome.proxy.settings.clear({ scope: "regular" });
-  } catch (error) {
-    // Not our setting or already cleared; registration still attempts.
-  }
-  await chrome.storage.local.set({
-    connected: false,
-    connecting: true,
-    degraded: false,
-    needsLogin: false,
-    lastError: "",
-  });
-  await refreshBadge();
+    await chrome.storage.local.set({
+      connecting: true,
+      degraded: false,
+      needsLogin: false,
+      lastError: "",
+    });
+    await refreshBadge();
 
-  const registered = await registerSession(profile);
-  await setProxy(profile);
-  await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
-  const healthy = await healthCheck(profile);
-  // Arm the recovery loop whenever connected, healthy or not: a degraded
-  // first connect must still retry (and self-heal) without a browser restart.
-  await chrome.alarms.create(RECOVER_ALARM, {
-    periodInMinutes: RECOVER_PERIOD_MINUTES,
-  });
-  await chrome.storage.local.set({
-    connected: true,
-    connecting: false,
-    degraded: !healthy,
-    needsLogin: !registered,
-    lastError: healthy
-      ? ""
-      : registered
-        ? `The bridge is unreachable (proxy connection failed). ${BRIDGE_GUIDANCE}`
-        : "The bridge did not accept the session registration; Chrome will " +
-          "show its proxy login dialog once \u2014 use the username and token " +
-          "shown in the popup.",
-  });
-  await refreshBadge();
+    let registered;
+    if (wasConnected) {
+      // Reconnecting while connected: the proxy stays in place the whole
+      // time (fail-closed, no leak window) — register through the tunnel.
+      registered = await registerSession(profile, "http");
+    } else {
+      // Fresh connect: registration must reach the bridge directly.
+      try {
+        await chrome.proxy.settings.clear({ scope: "regular" });
+      } catch (error) {
+        // Not our setting or already cleared; registration still attempts.
+      }
+      registered = await registerSession(profile, "https");
+    }
+    await setProxy(profile);
+    await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
+    const healthy = await healthCheck(profile);
+    // Arm the recovery loop whenever connected, healthy or not: a degraded
+    // first connect must still retry (and self-heal) without a browser restart.
+    await chrome.alarms.create(RECOVER_ALARM, {
+      periodInMinutes: RECOVER_PERIOD_MINUTES,
+    });
+    await chrome.storage.local.set({
+      connected: true,
+      connecting: false,
+      degraded: !healthy,
+      needsLogin: !registered,
+      lastError: healthy
+        ? ""
+        : registered
+          ? `The bridge is unreachable (proxy connection failed). ${BRIDGE_GUIDANCE}`
+          : "The bridge did not accept the session registration; Chrome will " +
+            "show its proxy login dialog once \u2014 use the username and token " +
+            "shown in the popup.",
+    });
+    await refreshBadge();
+  } catch (error) {
+    // Never leave the extension stuck in the connecting state; restore the
+    // prior connected/degraded picture and surface the failure.
+    await chrome.storage.local.set({
+      connecting: false,
+      connected: wasConnected,
+      degraded: wasConnected,
+      lastError: String((error && error.message) || error),
+    });
+    await refreshBadge();
+    throw error;
+  }
 }
 
 async function disconnect() {
@@ -201,12 +221,27 @@ async function recover() {
   if (!state.connected || !profile) return;
   const registered = await registerSession(profile, "http");
   const healthy = registered && (await healthCheck(profile));
-  const current = await getState();
-  if (healthy && current.degraded) {
-    await chrome.storage.local.set({ degraded: false, needsLogin: false, lastError: "" });
+  if (healthy) {
+    // Recovery always clears the blocked state and the login fallback flag.
+    await chrome.storage.local.set({
+      degraded: false,
+      needsLogin: false,
+      lastError: "",
+    });
     await refreshBadge();
-  } else if (!registered) {
-    await chrome.storage.local.set({ needsLogin: true });
+  } else {
+    // A failed periodic check must surface as blocked, even if no user
+    // traffic happened to trigger onProxyError in the meantime.
+    await chrome.storage.local.set({
+      degraded: true,
+      needsLogin: !registered,
+      lastError: registered
+        ? `The bridge is unreachable (periodic check failed). ${BRIDGE_GUIDANCE}`
+        : "The bridge did not accept the session registration; Chrome will " +
+          "show its proxy login dialog once \u2014 use the username and token " +
+          "shown in the popup.",
+    });
+    await refreshBadge();
   }
 }
 

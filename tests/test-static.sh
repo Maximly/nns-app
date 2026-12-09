@@ -175,6 +175,18 @@ grep -Fq 'Arm the recovery loop whenever connected' "$ROOT/chrome/background.js"
     echo 'unconditional alarm arming comment missing' >&2
     exit 1
 }
+grep -Fq 'no leak window' "$ROOT/chrome/background.js" || {
+    echo 'reconnect must keep the proxy in place (no leak window)' >&2
+    exit 1
+}
+grep -Fq 'periodic check failed' "$ROOT/chrome/background.js" || {
+    echo 'failed periodic checks must mark the state blocked' >&2
+    exit 1
+}
+grep -Fq 'Never leave the extension stuck' "$ROOT/chrome/background.js" || {
+    echo 'connect failures must clear the connecting state' >&2
+    exit 1
+}
 grep -Fq 'chrome/' "$ROOT/README.md" || {
     echo 'README does not reference the Chrome extension' >&2
     exit 1
