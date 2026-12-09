@@ -2396,6 +2396,7 @@ gateway_client_load() {
     ACCESS=${ACCESS:-openvpn}
     WEB_PORT=${WEB_PORT:-}
     WEB_TOKEN=${WEB_TOKEN:-}
+    WEB_CANARY=${WEB_CANARY:-}
     case "$ROUTE_MODE" in full|split) ;; *) die "Invalid route mode in $file." ;; esac
     case "$ACCESS" in
         openvpn|web) ;;

@@ -3,8 +3,8 @@
 
 const $ = (id) => document.getElementById(id);
 
-function activeProfile(profiles, activeId) {
-  return (profiles || []).find((p) => p.id === activeId);
+function findProfile(profiles, id) {
+  return (profiles || []).find((p) => p.id === id);
 }
 
 function validBundle(data) {
@@ -23,27 +23,29 @@ function validBundle(data) {
 }
 
 function statusText(state) {
-  const profile = activeProfile(state.profiles, state.activeId);
-  if (!state.activeId || !profile) return "Import an .nnsweb profile to start.";
+  const selected = findProfile(state.profiles, state.selectedId);
+  const connected = findProfile(state.profiles, state.connectedId);
+  if (!selected) return "Import an .nnsweb profile to start.";
   if (state.connecting) {
-    return `Connecting \u2192 ${profile.host}:${profile.port}\n` +
-      "Registering the session and verifying the bridge\u2026";
+    return `Connecting \u2192 ${selected.host}:${selected.port}\nVerifying the tunnel end to end\u2026`;
   }
   if (state.connected && state.degraded) {
-    const login = state.needsLogin
-      ? "The bridge did not accept session registration \u2014 Chrome will " +
-        "show its proxy login dialog once (see \u201cProxy login\u201d below).\n"
-      : "";
     const hint =
-      "Traffic is being blocked, not leaked. Fix the bridge or press " +
-      "Disconnect to restore direct browsing.\n" +
+      "Traffic is blocked, not leaked. Fix the cause or press Disconnect " +
+      "to restore direct browsing.\n" +
       (state.lastError || "");
-    return `Bridge unreachable \u00b7 ${profile.host}:${profile.port}\n${login}${hint}`;
+    return `Bridge blocked \u00b7 ${connected.host}:${connected.port}\n${hint}`;
   }
-  const line = state.connected
-    ? `Connected \u2192 ${profile.host}:${profile.port} (generation ${profile.generation})`
-    : `Disconnected \u00b7 ${profile.host}:${profile.port}`;
-  return `${line}\nBrowser traffic only; other applications are unaffected.`;
+  if (state.connected) {
+    const line = `Connected \u2192 ${connected.host}:${connected.port} (generation ${connected.generation})`;
+    const note =
+      state.selectedId === state.connectedId
+        ? "\nBrowser traffic only; other applications are unaffected."
+        : `\nSelected profile ${selected.name} is not connected yet \u2014 press Connect to switch.`;
+    return line + note;
+  }
+  return `Disconnected \u00b7 ${selected.host}:${selected.port}\n` +
+    "Browser traffic only; other applications are unaffected.";
 }
 
 async function load() {
@@ -58,12 +60,18 @@ async function load() {
     option.textContent = `${p.name} \u00b7 ${p.host}:${p.port}`;
     select.appendChild(option);
   }
-  select.value = state.activeId || "";
+  select.value = state.selectedId || "";
 
-  const profile = activeProfile(profiles, state.activeId);
-  $("dot").classList.toggle("on", Boolean(state.connected));
+  const selected = findProfile(profiles, state.selectedId);
+  const connected = findProfile(profiles, state.connectedId);
+  $("dot").classList.toggle("on", Boolean(state.connected && !state.degraded));
   $("status").textContent = statusText(state);
-  $("user").textContent = profile ? profile.username : "\u2014";
+  $("user").textContent = connected ? connected.username : selected ? selected.username : "\u2014";
+  $("copy").disabled = !selected;
+  $("connect").textContent =
+    state.connected && state.selectedId !== state.connectedId
+      ? "Switch to selected"
+      : "Connect";
 
   const ul = $("profiles");
   ul.innerHTML = "";
@@ -76,7 +84,7 @@ async function load() {
     activate.textContent = p.name;
     activate.addEventListener("click", async (event) => {
       event.preventDefault();
-      await chrome.storage.local.set({ activeId: p.id });
+      await chrome.storage.local.set({ selectedId: p.id });
       await load();
     });
 
@@ -86,21 +94,36 @@ async function load() {
     remove.addEventListener("click", async (event) => {
       event.preventDefault();
       const current = await chrome.runtime.sendMessage({ type: "state" });
-      const rest = (current.profiles || []).filter((x) => x.id !== p.id);
-      const nextActive =
-        current.activeId === p.id ? (rest.length ? rest[0].id : null) : current.activeId;
-      await chrome.storage.local.set({ profiles: rest, activeId: nextActive });
+      // A connected profile is removed only after a controlled disconnect:
+      // never delete the configuration a live proxy depends on.
+      if (current.connected && p.id === current.connectedId) {
+        const result = await chrome.runtime.sendMessage({ type: "disconnect" });
+        if (!result.ok) {
+          $("status").textContent = `Cannot remove connected profile: ${result.error}`;
+          return;
+        }
+      }
+      const after = await chrome.runtime.sendMessage({ type: "state" });
+      const rest = (after.profiles || []).filter((x) => x.id !== p.id);
+      const nextSelected =
+        after.selectedId === p.id ? (rest.length ? rest[0].id : null) : after.selectedId;
+      await chrome.storage.local.set({
+        profiles: rest,
+        selectedId: nextSelected,
+        connectedId: after.connectedId === p.id ? null : after.connectedId,
+      });
       await load();
     });
 
     li.append(activate, " \u00b7 ", remove);
-    if (state.activeId === p.id) li.append(" \u00b7 active");
+    if (state.selectedId === p.id) li.append(" \u00b7 selected");
+    if (state.connectedId === p.id) li.append(" \u00b7 connected");
     ul.appendChild(li);
   }
 }
 
 $("profile").addEventListener("change", async () => {
-  await chrome.storage.local.set({ activeId: $("profile").value || null });
+  await chrome.storage.local.set({ selectedId: $("profile").value || null });
   await load();
 });
 
@@ -143,14 +166,14 @@ $("file").addEventListener("change", async (event) => {
   };
   const state = await chrome.runtime.sendMessage({ type: "state" });
   const rest = (state.profiles || []).filter((p) => p.id !== profile.id);
-  await chrome.storage.local.set({ profiles: [...rest, profile], activeId: profile.id });
+  await chrome.storage.local.set({ profiles: [...rest, profile], selectedId: profile.id });
   await load();
   $("status").textContent = `Imported ${profile.name}; press Connect.`;
 });
 
 $("copy").addEventListener("click", async () => {
   const state = await chrome.runtime.sendMessage({ type: "state" });
-  const profile = activeProfile(state.profiles, state.activeId);
+  const profile = findProfile(state.profiles, state.selectedId);
   if (!profile) return;
   await navigator.clipboard.writeText(profile.token);
   $("status").textContent = "Token copied to clipboard.";

@@ -475,6 +475,9 @@ WEB_CHECK_SERVICE_EOF
 Description=Periodic NNS web bridge data-plane check for gateway %i
 
 [Timer]
+# OnActiveSec schedules the first run; OnUnitActiveSec alone would never
+# fire because it is relative to the previous activation.
+OnActiveSec=30s
 OnUnitActiveSec=60s
 AccuracySec=30s
 Unit=nns-web-check@%i.service

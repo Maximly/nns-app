@@ -21,6 +21,7 @@ ifeq ($(shell uname -s),Linux)
 	./tests/test-unified-commands.sh
 	./tests/test-managed-clients.sh
 	./tests/test-web-client.sh
+	./tests/test-chrome-extension.sh
 	./tests/test-set-via.sh
 	./tests/test-server-reinstall.sh
 	./tests/test-gateway-autoconfig.sh

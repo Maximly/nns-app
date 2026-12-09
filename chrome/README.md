@@ -51,19 +51,23 @@ proxy certificate, so trust must come from the OS store.
 
 On Connect the extension first registers a short-lived session at the
 bridge (`POST /register` with the bundle token), then enables the proxy and
-verifies it with the bridge's `/healthz` endpoint — the badge shows
-`ON` only after the bridge actually answers. Because the bridge accepts the
-registered client IP, Chrome never sees a `407` and **no proxy login
-dialog appears**. A periodic alarm (5 minutes) refreshes the session and
-self-heals: if the bridge goes down the badge shows `!` while the proxy
-stays configured (fail-closed), and it flips back to `ON` by itself when
-the bridge returns.
+verifies it end to end: the bridge's `/healthz` answers 200 only after it
+can open a connection through the gateway's exit itself, so the popup
+distinguishes bridge reachability, authentication, and upstream failures.
+The badge shows `ON` only after that verification passes. A periodic alarm
+(5 minutes) refreshes the session and self-heals: if the bridge goes down
+the badge shows `!` while the proxy stays configured (fail-closed), and it
+flips back to `ON` by itself when the bridge returns. The proxy is cleared
+only by an explicit Disconnect.
 
-Fallback: if the bridge does not support registration, Chrome shows its
-native proxy login once — username is the client name, password is the
-token (popup → **Copy token**) — and caches the credential. Rotating the
-client on the gateway invalidates the session token; press Connect again
-to re-register.
+Because the bridge accepts the registered client IP, Chrome never sees a
+`407` and no proxy login dialog appears. Security tradeoff (accepted
+product decision): sessions are IP-scoped, so devices behind the same
+NAT/CGNAT as an authenticated browser can use the bridge while the session
+lives. The classic Basic credential remains the fallback for non-browser
+clients and for bridges that predate registration — in that case Chrome
+shows its native proxy login once (username = client name, password =
+token from the popup) and caches it.
 
 ## Packaging
 
@@ -172,9 +176,8 @@ Chrome cannot connect to the bridge at all. Work through:
 
 - No per-site split routing yet (the proxy is fixed for everything); a PAC
   mode with bypass lists is a natural next step.
-- Sessions are per client IP: browsers behind the same NAT share the
-  registration, and the bridge trusts the IP until the session expires
-  (12 h) or the bridge restarts. Revoking/rotating the client restarts the
+- Sessions are IP-scoped (see "Connecting"): browsers behind the same NAT
+  share an active session. Revoking/rotating the client restarts the
   bridge and invalidates sessions.
 - Publishing on the Chrome Web Store needs a privacy policy and a
   justification for the `proxy` permission; loading unpacked has no such

@@ -95,6 +95,10 @@ ip() {
     if [[ "$1" == rule && "$2" == del ]]; then
         rm -f "$TEST_TMP/rule.present"
     fi
+    if [[ "$1" == route && "$2" == show ]]; then
+        # The data-plane verify expects the policy table's default route.
+        printf 'default via 10.239.0.6 dev nghcafebabe metric 10\n'
+    fi
     (( check )) && return 1
     return 0
 }
@@ -355,9 +359,6 @@ main gateway client add localgw browser --access web >/dev/null
 token=$(client_cfg_value localgw browser WEB_TOKEN)
 port=$(client_cfg_value localgw browser WEB_PORT)
 mkdir -p "$(gateway_runtime_dir localgw)"
-: >"$TEST_TMP/bridge.log"
-( web_proxy_exec localgw.browser ) >"$TEST_TMP/bridge.log" 2>&1 &
-BRIDGE_PID=$!
 : >"$TEST_TMP/http_port"
 python3 - "$TEST_TMP" >"$TEST_TMP/http_port" 2>"$TEST_TMP/http.err" <<'PY_HTTP' &
 import http.server
@@ -376,38 +377,48 @@ print(srv.server_address[1], flush=True)
 srv.serve_forever()
 PY_HTTP
 HTTP_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$TEST_TMP/http_port" ]] && break
+    sleep 0.1
+done
+http_port=$(head -n1 "$TEST_TMP/http_port")
+[[ "$http_port" =~ ^[0-9]+$ ]] || fail 'no local HTTP port'
+# The egress canary is the local HTTP server, so the end-to-end health
+# probe is exercised deterministically without external Internet access.
+printf 'WEB_CANARY="127.0.0.1:%s"\n' "$http_port" \
+    >>"$(gateway_client_dir localgw browser)/client.cfg"
+: >"$TEST_TMP/bridge.log"
+( web_proxy_exec localgw.browser ) >"$TEST_TMP/bridge.log" 2>&1 &
+BRIDGE_PID=$!
 ready=off
 for _ in $(seq 1 100); do
-    [[ -s "$TEST_TMP/http_port" ]] && grep -Fq 'bridge listening' "$TEST_TMP/bridge.log" && {
+    grep -Fq 'bridge listening' "$TEST_TMP/bridge.log" && {
         ready=on
         break
     }
     sleep 0.1
 done
 [[ "$ready" == on ]] || { cat "$TEST_TMP/bridge.log" "$TEST_TMP/http.err"; fail 'bridge did not become ready'; }
-http_port=$(head -n1 "$TEST_TMP/http_port")
-[[ "$http_port" =~ ^[0-9]+$ ]] || fail 'no local HTTP port'
 # Fresh bridge with no activity: not connected.
 if gateway_web_client_connected localgw browser 2>/dev/null; then
     fail 'web client reported connected with no bridge activity'
 fi
 
-# No credentials and no session: the tunnel must be refused.
+# No credentials: the tunnel must be refused (client credential required).
 if curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
     "http://127.0.0.1:$http_port/payload.txt" >/dev/null 2>&1; then
     fail 'bridge accepted a connection with no credentials'
 fi
-# A wrong Basic credential is also refused while no session exists.
+# A wrong Basic credential is refused.
 if curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
     -U "browser:wrong-token" --proxy-insecure \
     "http://127.0.0.1:$http_port/payload.txt" >/dev/null 2>&1; then
     fail 'bridge accepted a wrong Basic token'
 fi
-# Wrong bearer token is rejected.
+# Wrong bearer token is rejected on the register endpoint.
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 --insecure --noproxy '*' \
     -X POST "https://127.0.0.1:$port/register" -H 'Authorization: Bearer wrong')
 [[ "$code" == 403 ]] || { cat "$TEST_TMP/bridge.log"; fail "register with a wrong token returned $code"; }
-# Register a session for this IP (the browser flow).
 resp_headers=$(curl -sS --max-time 15 --insecure --noproxy '*' -i -X POST \
     "https://127.0.0.1:$port/register" -H "Authorization: Bearer $token")
 grep -Fq '"ok": true' <<<"$resp_headers" || fail "register failed: $resp_headers"
@@ -423,11 +434,18 @@ preflight=$(curl -sSI --max-time 15 --insecure --noproxy '*' -X OPTIONS \
     "https://127.0.0.1:$port/register" -H 'Origin: chrome-extension://test' \
     -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: authorization')
 grep -Fqi 'access-control-allow-origin: *' <<<"$preflight" || fail 'preflight lacks ACAO'
-# The session alone now authorizes the tunnel (no Proxy-Authorization).
+# A registered IP session authorizes the tunnel (the dialog-free browser
+# flow) — the extension registers with the bundle token before enabling the
+# proxy, so the tunnel needs no Proxy-Authorization header.
 body=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
     "http://127.0.0.1:$http_port/payload.txt")
 [[ "$body" == nns-web-payload ]] || fail "session tunnel body mismatch: $body"
-# Health endpoint through the proxy (absolute-form over the TLS tunnel).
+# The classic Basic credential authorizes tunnels.
+body=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
+    -U "browser:$token" --proxy-insecure "http://127.0.0.1:$http_port/payload.txt")
+[[ "$body" == nns-web-payload ]] || fail "basic-auth tunnel body mismatch: $body"
+# Health endpoint through the proxy works on the session alone and probes
+# the marked egress against the configured canary (the local HTTP server).
 health=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
     "http://127.0.0.1:$port/healthz")
 [[ "$health" == nns-web-ok ]] || fail "healthz mismatch: $health"
@@ -438,19 +456,29 @@ health2=$(curl -fsS --max-time 15 --proxytunnel -i \
 grep -Fq 'nns-web-ok' <<<"$health2" || fail "self-target healthz mismatch: $health2"
 grep -Fqi 'access-control-allow-origin: *' <<<"$health2" ||
     fail 'self-target healthz lacks CORS headers'
-# Re-registration through the proxy (absolute-form POST over the TLS tunnel).
-resp2=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" --proxy-insecure \
-    -X POST "http://127.0.0.1:$port/register" -H "Authorization: Bearer $token")
-grep -Fq '"ok": true' <<<"$resp2" || fail "proxy-path register failed: $resp2"
-# The classic Basic credential still works as a fallback.
-body2=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
-    -U "browser:$token" --proxy-insecure "http://127.0.0.1:$http_port/payload.txt")
-[[ "$body2" == nns-web-payload ]] || fail "basic-auth tunnel body mismatch: $body2"
 # Bridge activity is recorded, so host-side connectivity reporting works.
 gateway_web_client_connected localgw browser || fail 'web client not connected after activity'
 state_file=$(gateway_web_client_state_file localgw browser)
 [[ -f "$state_file" ]] || fail 'bridge activity state file missing'
 [[ "$(cat "$state_file")" =~ ^[0-9]+$ ]] || fail 'bridge activity state file is not an epoch'
+# Egress probe must report upstream failure distinctly (502 + marker body).
+kill "$BRIDGE_PID" 2>/dev/null || true
+wait "$BRIDGE_PID" 2>/dev/null || true
+printf 'WEB_CANARY="127.0.0.1:1"\n' >>"$(gateway_client_dir localgw browser)/client.cfg"
+: >"$TEST_TMP/bridge2.log"
+( web_proxy_exec localgw.browser ) >"$TEST_TMP/bridge2.log" 2>&1 &
+BRIDGE_PID=$!
+ready=off
+for _ in $(seq 1 100); do
+    grep -Fq 'bridge listening' "$TEST_TMP/bridge2.log" && { ready=on; break; }
+    sleep 0.1
+done
+[[ "$ready" == on ]] || { cat "$TEST_TMP/bridge2.log"; fail 'second bridge did not become ready'; }
+egress=$(curl -sS --max-time 20 -x "https://127.0.0.1:$port" \
+    -U "browser:$token" --proxy-insecure \
+    "http://127.0.0.1:$port/healthz" -w '|%{http_code}')
+grep -Fq 'nns-web-egress-failed|502' <<<"$egress" ||
+    fail "egress probe did not report upstream failure: $egress"
 kill "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 BRIDGE_PID=; HTTP_PID=

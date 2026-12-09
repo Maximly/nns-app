@@ -83,6 +83,10 @@ grep -Fq 'nns-web-check@' "$INSTALLER" || {
     echo 'web data-plane checker units missing from the installer' >&2
     exit 1
 }
+grep -Fq 'OnActiveSec=30s' "$INSTALLER" || {
+    echo 'web checker timer cannot fire its first run (OnActiveSec missing)' >&2
+    exit 1
+}
 grep -Fq 'gateway_web_data_plane_verify' "$INSTALLER" || {
     echo 'web data-plane verify/repair hook missing from the installer' >&2
     exit 1
@@ -160,31 +164,46 @@ grep -Fq 'healthz' "$ROOT/chrome/background.js" || {
     echo 'extension lacks the bridge health check' >&2
     exit 1
 }
+grep -Fq 'nns-web-egress-failed' "$INSTALLER" || {
+    echo 'bridge egress probe marker missing from the installer' >&2
+    exit 1
+}
 grep -Fq 'chrome.alarms' "$ROOT/chrome/background.js" || {
-    echo 'extension lacks session refresh/recovery alarms' >&2
+    echo 'extension lacks recovery alarms' >&2
     exit 1
 }
 # The recovery alarm must be armed on every connect (degraded first connects
-# still retry), so the create call appears in connect() and onStartup() only,
-# never guarded by the health result.
+# still retry), so the create call appears in connect() and onStartup() only.
 [[ "$(grep -c 'chrome.alarms.create(RECOVER_ALARM' "$ROOT/chrome/background.js")" == 2 ]] || {
     echo 'recovery alarm is not created unconditionally on connect and startup' >&2
     exit 1
 }
-grep -Fq 'Arm the recovery loop whenever connected' "$ROOT/chrome/background.js" || {
-    echo 'unconditional alarm arming comment missing' >&2
+grep -Fq 'The proxy is cleared ONLY by an explicit disconnect' "$ROOT/chrome/background.js" || {
+    echo 'fail-closed invariant missing (proxy cleared only on explicit disconnect)' >&2
     exit 1
 }
-grep -Fq 'no leak window' "$ROOT/chrome/background.js" || {
-    echo 'reconnect must keep the proxy in place (no leak window)' >&2
+grep -Fq 'runExclusive' "$ROOT/chrome/background.js" || {
+    echo 'connection operations are not serialized' >&2
     exit 1
 }
-grep -Fq 'periodic check failed' "$ROOT/chrome/background.js" || {
-    echo 'failed periodic checks must mark the state blocked' >&2
+grep -Fq 'connectedId' "$ROOT/chrome/background.js" || {
+    echo 'selected vs connected profile split missing' >&2
     exit 1
 }
-grep -Fq 'Never leave the extension stuck' "$ROOT/chrome/background.js" || {
-    echo 'connect failures must clear the connecting state' >&2
+grep -Fq 'classifyProxyError' "$ROOT/chrome/background.js" || {
+    echo 'proxy error classification missing' >&2
+    exit 1
+}
+grep -Fq 'webRTCIPHandlingPolicy.clear' "$ROOT/chrome/background.js" || {
+    echo 'webrtc policy release on disconnect missing' >&2
+    exit 1
+}
+grep -Fq 'proxyIsOurs' "$ROOT/chrome/background.js" || {
+    echo 'transactional proxy/state reconciliation missing' >&2
+    exit 1
+}
+grep -Fq 'disconnect' "$ROOT/chrome/popup.js" || {
+    echo 'popup does not disconnect before removing a connected profile' >&2
     exit 1
 }
 grep -Fq 'chrome/' "$ROOT/README.md" || {

@@ -53,24 +53,34 @@ Highlights are grouped by major release series. Individual patch and minor relea
   (update-ca-certificates / update-ca-trust / NSS). A supplied bundle is
   also copied into the extension directory as `preload.json`, which the
   extension auto-imports on first run, so after the Load unpacked click
-  only Connect remains. The bridge gained a token-registered per-IP
-  session endpoint (`POST /register`) and a `/healthz` probe: the
-  extension registers before enabling the proxy, so the native proxy login
-  dialog never appears (Basic auth stays as the non-browser fallback), and
-  the state machine distinguishes connecting/connected/blocked with a
-  periodic alarm that refreshes sessions and self-heals when the bridge
-  returns. Adding a web client also enables a per-gateway checker timer
+  only Connect remains. Tunnel authorization uses the dialog-free session
+  model (the extension registers a short-lived IP session with the bundle
+  token before enabling the proxy; the classic Basic credential remains
+  the non-browser fallback). Sessions are IP-scoped — devices behind the
+  same NAT/CGNAT share an active session — an accepted product tradeoff
+  documented in the README; `rotate`/`revoke` invalidate sessions via the
+  bridge restart. `/healthz` became an end-to-end probe
+  (it answers 200 only after a marked egress connect to a canary
+  succeeds), so the extension distinguishes bridge reachability,
+  authentication, and upstream failure, and the extension state machine
+  was rebuilt: connection state is transactional (never Disconnected while
+  a proxy is set), the selected profile is separate from the connected
+  profile, connected profiles are removed only after a controlled
+  disconnect, all operations serialize through a generation counter, the
+  proxy is cleared only by an explicit disconnect, and WebRTC control is
+  released rather than re-written on disconnect. A headless Node test
+  harness (`tests/test-chrome-extension.sh`) covers connect failure,
+  fail-closed reconnect, recovery classification, profile switching,
+  disconnect semantics, Chrome restart and concurrent operations. Adding a
+  web client also enables a per-gateway checker timer
   (`nns-web-check@<gateway>.timer`) that verifies the data plane every
-  minute and rebuilds it when an upstream app restart has recreated the
-  namespace and orphaned the transit veth — the failure mode that
-  previously left bridges serving with blackholed egress; the checker
-  timer is armed by every bridge start, so clients created before the
-  checker existed are covered too. Web clients never open an OpenVPN
-  session, so `list`/`status` now report their connectivity from the
-  bridge's recorded activity (session refresh / authorized tunnels) with
-  a 15-minute window matching the extension's refresh cadence. The Web
-  Store submission zip is regenerated on demand with
-  `tools/package-chrome.py`.
+  minute and rebuilds it when an upstream app restart recreated the
+  namespace and orphaned the transit veth; the checker timer is armed by
+  every bridge start, so clients created before the checker existed are
+  covered too. Web clients never open an OpenVPN session, so
+  `list`/`status` report their connectivity from the bridge's recorded
+  activity with a 15-minute window. The Web Store submission zip is
+  regenerated on demand with `tools/package-chrome.py`.
 
 ## 2.2 — AnyConnect / OpenConnect backend (2026)
 

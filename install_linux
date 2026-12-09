@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.4.137 token when assembling install_linux. An unsubstituted value
+# 2.4.143 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.4.137"
+_nns_version="2.4.143"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -250,7 +250,7 @@ reset_gateway_cfg_vars() {
 reset_gateway_client_vars() {
     CLIENT_NAME="" STATUS="" CERT_SERIAL="" CREATED_AT="" REVOKED_AT=""
     GENERATION="" CLOAK_UID="" FIXED_IP="" ROUTE_MODE="full"
-    ACCESS="openvpn" WEB_PORT="" WEB_TOKEN=""
+    ACCESS="openvpn" WEB_PORT="" WEB_TOKEN="" WEB_CANARY=""
 }
 
 required_binary() {
@@ -1406,6 +1406,9 @@ WEB_CHECK_SERVICE_EOF
 Description=Periodic NNS web bridge data-plane check for gateway %i
 
 [Timer]
+# OnActiveSec schedules the first run; OnUnitActiveSec alone would never
+# fire because it is relative to the previous activation.
+OnActiveSec=30s
 OnUnitActiveSec=60s
 AccuracySec=30s
 Unit=nns-web-check@%i.service
@@ -9163,6 +9166,7 @@ gateway_client_load() {
     ACCESS=${ACCESS:-openvpn}
     WEB_PORT=${WEB_PORT:-}
     WEB_TOKEN=${WEB_TOKEN:-}
+    WEB_CANARY=${WEB_CANARY:-}
     case "$ROUTE_MODE" in full|split) ;; *) die "Invalid route mode in $file." ;; esac
     case "$ACCESS" in
         openvpn|web) ;;
@@ -11497,35 +11501,55 @@ web_parse_instance() {
     validate_gateway_client_name "$WEB_INSTANCE_CLIENT"
 }
 
-# Verify the gateway data plane still owns its transit veth inside the
-# upstream namespace. An upstream app restart recreates the namespace and
-# destroys the veth peer; without this check the bridge keeps serving with
-# its marked egress blackholed (connections time out) until someone
-# remembers to restart the gateway.
+# Verify the gateway data plane is complete: runtime record, the policy
+# table's default route, and the transit veth peer inside the upstream
+# namespace. An upstream app restart recreates the namespace and destroys
+# the veth; a failed gateway start tears the table down without rebuilding
+# it. Either leaves the bridge serving with its marked egress blackholed
+# (connections fail) until someone restarts the gateway.
 #
-# Repair goes through the gateway SERVICE, never a direct gateway_up call:
-# gateway_up tears down the live OpenVPN tun, which is only safe while the
-# server is not running (its ExecStartPre sequence).
+# Repair goes through the gateway SERVICE, never a direct gateway_up call
+# while it runs: gateway_up tears down the live OpenVPN tun, which is only
+# safe during the service's own start sequence.
 gateway_web_data_plane_verify() {
-    local gateway=$1 runtime upstream_ns
-    if [[ ! -f "$(gateway_runtime_file "$gateway")" ]]; then
-        if systemctl is-active --quiet "nns-gateway@${gateway}.service"; then
-            warn "Gateway '$gateway' data plane runtime is missing; restarting its service to rebuild it."
-            systemctl restart "nns-gateway@${gateway}.service" ||
-                warn "Could not restart the gateway service for '$gateway'."
-        else
-            gateway_up "$gateway"
+    local gateway=$1 runtime upstream_ns broken=no
+    if [[ ! -f "$(gateway_runtime_file "$gateway")" ]] ||
+       ! ip route show table "$ROUTE_TABLE" 2>/dev/null | grep -Fq 'default via'; then
+        broken=yes
+    else
+        runtime=$(gateway_runtime_file "$gateway")
+        upstream_ns=$(runtime_read_value "$runtime" UPSTREAM_NS_RUNTIME 2>/dev/null || true)
+        [[ -z "$upstream_ns" ]] && broken=yes
+        if [[ "$broken" == no ]] &&
+           ! ip netns exec "$upstream_ns" ip link show "$GATEWAY_VETH_NS" >/dev/null 2>&1; then
+            broken=yes
         fi
+    fi
+    [[ "$broken" == no ]] && return 0
+    local state now last
+    state=$(systemctl is-active "nns-gateway@${gateway}.service" 2>/dev/null || true)
+    if [[ "$state" == activating || "$state" == deactivating ]]; then
+        # Mid-transition: the veth/table are legitimately absent for a
+        # moment. Do not queue another restart on top of the running one —
+        # the next tick re-checks once the transition settles.
         return 0
     fi
-    runtime=$(gateway_runtime_file "$gateway")
-    upstream_ns=$(runtime_read_value "$runtime" UPSTREAM_NS_RUNTIME 2>/dev/null || true)
-    if [[ -z "$upstream_ns" ]] ||
-       ! ip netns exec "$upstream_ns" ip link show "$GATEWAY_VETH_NS" >/dev/null 2>&1; then
-        warn "Upstream namespace lost the gateway transit veth; restarting the gateway service to rebuild its data plane."
+    # Rate-limit repairs: transient flaps must not restart the gateway
+    # (and drop its VPN clients) more often than every 5 minutes.
+    now=$(date +%s)
+    last=$(cat "$(gateway_web_client_state_file "$gateway" __repair__)" 2>/dev/null || true)
+    if [[ "$last" =~ ^[0-9]+$ ]] && (( now - last < 300 )); then
+        return 0
+    fi
+    printf '%s\n' "$now" >"$(gateway_web_client_state_file "$gateway" __repair__)" 2>/dev/null || true
+    if [[ "$state" == active ]]; then
+        warn "Gateway '$gateway' data plane is incomplete; restarting its service to rebuild it."
         systemctl restart "nns-gateway@${gateway}.service" ||
             warn "Could not restart the gateway service for '$gateway'."
+    else
+        gateway_up "$gateway"
     fi
+    return 1
 }
 
 # systemd timer entry point: reconcile an enabled gateway's web data plane.
@@ -11549,7 +11573,11 @@ web_check_exec() {
         shopt -u nullglob
         return 0
     fi
-    gateway_web_data_plane_verify "$gateway"
+    # Verify; re-apply the web rules only when a repair actually happened
+    # (healthy ticks must not flush and rebuild the chains every minute).
+    if gateway_web_data_plane_verify "$gateway"; then
+        return 0
+    fi
     gateway_web_data_plane_up "$gateway"
 }
 
@@ -11619,13 +11647,19 @@ web_proxy_exec() {
     exec python3 - "$WEB_PORT" "$WEB_INSTANCE_CLIENT" "$WEB_TOKEN" \
         "$cert" "$key" "$mark" "${PUBLIC_HOST:-}" \
         "$(gateway_web_client_state_file "$WEB_INSTANCE_GATEWAY" "$WEB_INSTANCE_CLIENT")" \
+        "${WEB_CANARY:-example.com:443}" \
         <<'PY_NNS_WEB_PROXY'
 """nns-app web client bridge: HTTPS CONNECT proxy with token auth.
 
-The browser flow registers a short-lived session (POST /register with a
-Bearer token) so CONNECT tunnels from that IP need no Proxy-Authorization
-header and Chrome never shows a proxy login dialog. The classic Basic
-credential stays accepted as a fallback for non-browser clients.
+Tunnels authenticate per connection with the client credential (Basic
+proxy auth), never by source IP: users sharing a NAT/CGNAT address must not
+inherit another browser's access. The bridge's own endpoints
+(POST /register with the bearer token, GET /healthz) are reachable
+origin-form over the proxy TLS or through a self-target CONNECT.
+
+/healthz is an end-to-end probe: it answers 200 only after the bridge can
+open a marked egress connection to the configured canary, so a healthy
+answer proves the browser-to-gateway path AND the gateway's exit.
 
 Egress: when a mark is given (VPN-backed gateway), every upstream socket is
 marked with SO_MARK before connect so the gateway's fwmark policy rule routes
@@ -11649,6 +11683,7 @@ cert, key = sys.argv[4], sys.argv[5]
 mark = int(sys.argv[6])
 public_host = sys.argv[7].lower()
 state_file = sys.argv[8] if len(sys.argv) > 8 else ""
+canary = (sys.argv[9] if len(sys.argv) > 9 else "") or "example.com:443"
 
 SESSION_TTL = 12 * 3600
 SESSIONS = {}
@@ -11816,7 +11851,7 @@ def relay(conn, upstream):
                     upstream_eof = True
 
 
-def connect_target(target):
+def connect_target(target, timeout=15):
     """Open a marked upstream connection for 'host:port' or an absolute URL."""
     if target.startswith(b"http://"):
         rest = target[len(b"http://"):]
@@ -11833,9 +11868,32 @@ def connect_target(target):
     if mark:
         # SO_MARK routes this socket through the gateway fwmark rule.
         upstream.setsockopt(socket.SOL_SOCKET, 36, struct.pack("=I", mark))
-    upstream.settimeout(15)
+    upstream.settimeout(timeout)
     upstream.connect(infos[0][4])
     return upstream
+
+
+def health_probe():
+    """End-to-end probe: 200 only when the marked egress can reach the canary."""
+    try:
+        upstream = connect_target(canary.encode("utf-8"), timeout=8)
+        try:
+            upstream.close()
+        except OSError:
+            pass
+        return b"nns-web-ok", True
+    except Exception as exc:
+        log("health egress probe failed: %s" % (exc,))
+        return b"nns-web-egress-failed", False
+
+
+def send_health_response(tls_conn):
+    body, ok = health_probe()
+    status = b"HTTP/1.1 200 OK" if ok else b"HTTP/1.1 502 Bad Gateway"
+    tls_conn.sendall(
+        status + b"\r\n" + CORS_HEADERS + b"Content-Length: "
+        + str(len(body)).encode("utf-8") + b"\r\nConnection: close\r\n\r\n" + body
+    )
 
 
 def is_self_target(target):
@@ -11872,12 +11930,7 @@ def handle_self_target(tls_conn, peer_ip):
     method = parts[0].upper() if parts else b""
     path = parts[1] if len(parts) > 1 else b""
     if method == b"GET" and path == b"/healthz":
-        body = b"nns-web-ok"
-        tls_conn.sendall(
-            b"HTTP/1.1 200 OK\r\n" + CORS_HEADERS
-            + b"Content-Length: " + str(len(body)).encode("utf-8")
-            + b"\r\nConnection: close\r\n\r\n" + body
-        )
+        send_health_response(tls_conn)
     elif method == b"POST" and path == b"/register":
         if check_bearer(inner):
             session_register(peer_ip)
@@ -11931,12 +11984,7 @@ def handle(tls_conn):
         # these directly (https, before the proxy is set) or through the
         # proxy (curl absolute-form / Chrome CONNECT self-target).
         if method == b"GET" and target == b"/healthz":
-            body = b"nns-web-ok"
-            tls_conn.sendall(
-                b"HTTP/1.1 200 OK\r\n" + CORS_HEADERS
-                + b"Content-Length: " + str(len(body)).encode("utf-8")
-                + b"\r\nConnection: close\r\n\r\n" + body
-            )
+            send_health_response(tls_conn)
             return
         if method == b"POST" and target == b"/register":
             if check_bearer(head):
@@ -11951,8 +11999,13 @@ def handle(tls_conn):
             tls_conn.sendall(RESP_400)
             return
 
-        # Authorize by the classic Basic proxy credential or by a session
-        # registered for this client IP (the browser flow — no login dialog).
+        # Authorize by the client credential or by a session registered for
+        # this client IP. The session is the dialog-free browser flow: the
+        # extension registers with the bundle token before enabling the
+        # proxy. Basic remains for non-browser clients and as a fallback.
+        # Sessions are IP-scoped: devices behind the same NAT/CGNAT share an
+        # active session — an accepted, documented tradeoff for the
+        # dialog-free UX (see the README's security notes).
         if not check_auth(head) and not session_valid(peer_ip):
             tls_conn.sendall(RESP_407)
             return
