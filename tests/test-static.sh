@@ -164,6 +164,17 @@ grep -Fq 'chrome.alarms' "$ROOT/chrome/background.js" || {
     echo 'extension lacks session refresh/recovery alarms' >&2
     exit 1
 }
+# The recovery alarm must be armed on every connect (degraded first connects
+# still retry), so the create call appears in connect() and onStartup() only,
+# never guarded by the health result.
+[[ "$(grep -c 'chrome.alarms.create(RECOVER_ALARM' "$ROOT/chrome/background.js")" == 2 ]] || {
+    echo 'recovery alarm is not created unconditionally on connect and startup' >&2
+    exit 1
+}
+grep -Fq 'Arm the recovery loop whenever connected' "$ROOT/chrome/background.js" || {
+    echo 'unconditional alarm arming comment missing' >&2
+    exit 1
+}
 grep -Fq 'chrome/' "$ROOT/README.md" || {
     echo 'README does not reference the Chrome extension' >&2
     exit 1

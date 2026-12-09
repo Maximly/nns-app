@@ -146,11 +146,11 @@ async function connect() {
   await setProxy(profile);
   await chrome.privacy.network.webRTCIPHandlingPolicy.set({ value: WEBRTC_POLICY });
   const healthy = await healthCheck(profile);
-  if (healthy) {
-    await chrome.alarms.create(RECOVER_ALARM, {
-      periodInMinutes: RECOVER_PERIOD_MINUTES,
-    });
-  }
+  // Arm the recovery loop whenever connected, healthy or not: a degraded
+  // first connect must still retry (and self-heal) without a browser restart.
+  await chrome.alarms.create(RECOVER_ALARM, {
+    periodInMinutes: RECOVER_PERIOD_MINUTES,
+  });
   await chrome.storage.local.set({
     connected: true,
     connecting: false,
