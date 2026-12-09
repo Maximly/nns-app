@@ -42,10 +42,10 @@ FEATURES
 
 - Import .nnsweb profiles (gateway, client, generation, endpoint, token).
 - Multiple profiles, one active at a time; switch in two clicks.
-- No proxy login dialog, ever: the extension answers Chrome's proxy
+- No proxy login dialog: the extension answers Chrome's proxy
   authentication challenges automatically with the profile's credential
-  (webRequestAuthProvider), so every tunnel proves possession of the
-  credential — no IP-based session authorization.
+  (Chrome 124+), so every tunnel proves possession of the credential —
+  no IP-based session authorization.
 - ON/OFF badge and live status with health checks; the extension re-checks
   the bridge periodically and reconnects automatically when it returns.
 - No background activity while disconnected.

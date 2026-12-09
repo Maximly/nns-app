@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.4.155 token when assembling install_linux. An unsubstituted value
+# 2.4.159 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.4.155"
+_nns_version="2.4.159"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -11882,6 +11882,10 @@ def relay(conn, upstream):
                     conn_eof = True
                 else:
                     upstream_eof = True
+                continue
+            # Actual bytes flowed: only now does the tunnel count as a
+            # proven egress (a bare TCP connect proves nothing).
+            note_success()
 
 
 def connect_target(target, timeout=15):
@@ -12112,7 +12116,6 @@ def handle(tls_conn):
                 log("connect to %s failed: %s" % (target, exc))
                 tls_conn.sendall(RESP_502)
                 return
-            note_success()
             tls_conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         else:
             # Absolute-form proxy request (e.g. curl for http:// URLs through
@@ -12124,7 +12127,6 @@ def handle(tls_conn):
                 log("connect to %s failed: %s" % (target, exc))
                 tls_conn.sendall(RESP_502)
                 return
-            note_success()
             decoded = target.decode("ascii", "replace")
             path = decoded.split("/", 3)[3] if decoded.count("/") >= 3 else ""
             if not path.startswith("/"):

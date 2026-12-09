@@ -163,7 +163,6 @@ $("file").addEventListener("change", async (event) => {
   const result = await chrome.runtime.sendMessage({
     type: "importProfile",
     profile,
-    replaceConnected: true,
   });
   if (!result.ok) {
     $("status").textContent = `Import failed: ${result.error}`;

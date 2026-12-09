@@ -62,6 +62,7 @@ function makeChrome() {
     authRequired: [],
     completed: [],
     errorOccurred: [],
+    settingsChanged: [],
   };
 
   const chrome = {
@@ -95,6 +96,11 @@ function makeChrome() {
         },
         async get() {
           return { levelOfControl: proxy.levelOfControl, value: proxy.value };
+        },
+        onChange: {
+          addListener(fn) {
+            listeners.settingsChanged.push(fn);
+          },
         },
       },
       onProxyError: {
@@ -666,6 +672,228 @@ async function main() {
     await new Promise((r) => setTimeout(r, 30));
     assert(m.proxy.clearCalls === clearsBefore, "worker restart preload cleared the proxy");
     assert(m.state.connected === true, "worker restart preload disconnected");
+  });
+
+  // 19. Worker died after setProxy but before the connected write: the
+  // restart reconciles from the EFFECTIVE proxy.
+  await scenario("worker death after proxy applied reconciles", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    m.proxy.levelOfControl = "controlled_by_this_extension";
+    m.proxy.value = {
+      mode: "fixed_servers",
+      rules: { singleProxy: { scheme: "https", host: "127.0.0.1", port: 45000 } },
+    };
+    await m.chrome.storage.local.set({
+      profiles: [PROFILE],
+      selectedId: PROFILE.id,
+      connecting: true,
+      connected: false,
+    });
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.connected === true, "effective proxy not reconciled to connected");
+    assert(m.state.connectedId === PROFILE.id, "connectedId not reconciled");
+    assert(m.state.connecting === false, "stuck connecting");
+    assert(m.state.degraded === false, "verification not completed");
+    assert(m.alarms["nns-web-recover"], "recovery alarm not restored");
+  });
+
+  // 20. Worker died mid-verification (connected but still connecting):
+  // the restart finishes the probe and clears the transitional flag.
+  await scenario("worker death during verification completes", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    m.proxy.levelOfControl = "controlled_by_this_extension";
+    m.proxy.value = {
+      mode: "fixed_servers",
+      rules: { singleProxy: { scheme: "https", host: "127.0.0.1", port: 45000 } },
+    };
+    await m.chrome.storage.local.set({
+      profiles: [PROFILE],
+      selectedId: PROFILE.id,
+      connectedId: PROFILE.id,
+      connecting: true,
+      connected: true,
+    });
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.connecting === false, "stuck connecting after verification");
+    assert(m.state.connected === true, "lost connection");
+    assert(m.state.degraded === false, "verification incomplete");
+  });
+
+  // 21. Rotated credentials survive worker restarts: preload never
+  // overwrites an existing profile.
+  await scenario("rotated credentials survive preload", async (m, ctx) => {
+    const rotated = { ...PROFILE, token: "new-token" };
+    ctx.fetch = async (url) => {
+      if (url.includes("preload.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            format: "nnsweb",
+            gateway: "gw",
+            client: "browser",
+            endpoint: { host: "127.0.0.1", port: 45000 },
+            auth: { username: "browser", token: "old-token" },
+            generation: 1,
+          }),
+        };
+      }
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [rotated], selectedId: PROFILE.id });
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert(m.state.profiles.length === 1, "profile duplicated by preload");
+    assert(m.state.profiles[0].token === "new-token", "rotated credentials overwritten by preload");
+  });
+
+  // 22. Removed profiles stay removed (tombstone) across restarts.
+  await scenario("removed profile not resurrected", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.includes("preload.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            format: "nnsweb",
+            gateway: "gw",
+            client: "browser",
+            endpoint: { host: "127.0.0.1", port: 45000 },
+            auth: { username: "browser", token: "tok" },
+            generation: 1,
+          }),
+        };
+      }
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({
+      profiles: [],
+      selectedId: null,
+      preloadDone: true,
+      removedProfileIds: ["gw/browser"],
+    });
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert(m.state.profiles.length === 0, "removed profile resurrected by preload");
+  });
+
+  // 23. Connected profile replacement: same endpoint = transactional
+  // credential rotation (proxy stays); different endpoint = rejected.
+  await scenario("connected profile replacement stays protected", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    const clearsBefore = m.proxy.clearCalls;
+    const resp = await send(m.listeners, "importProfile", {
+      profile: { ...PROFILE, token: "rotated-token" },
+    });
+    assert(resp.ok, "credential rotation rejected: " + JSON.stringify(resp));
+    assert(m.state.connected === true, "credential rotation disconnected");
+    assert(m.proxy.clearCalls === clearsBefore, "credential rotation cleared the proxy");
+    assert(m.state.profiles[0].token === "rotated-token", "new token not stored");
+
+    const reject = await send(m.listeners, "importProfile", {
+      profile: { ...PROFILE, port: 46000 },
+    });
+    assert(reject.ok === false, "endpoint change on a connected profile accepted");
+    assert(m.state.connected === true, "rejected import disconnected");
+  });
+
+  // 24. Ownership loss → unprotected (intent kept); restoration via the
+  // settings change listener re-asserts the connection.
+  await scenario("ownership loss and restoration", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    m.proxy.levelOfControl = "controlled_by_other_extension";
+    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.connected === false, "ownership loss still connected");
+    assert(m.state.errorCode === "unprotected", "not unprotected: " + m.state.errorCode);
+    assert(m.state.connectedId === PROFILE.id, "connection intent lost");
+    // Chrome hands the proxy back to us: the change listener recovers.
+    m.proxy.levelOfControl = "controlled_by_this_extension";
+    m.listeners.settingsChanged[0]();
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.connected === true, "ownership restoration not recognized");
+    assert(m.state.errorCode === "", "unprotected state not cleared");
+  });
+
+  // 25. Answered auth challenges are live proof: a "bridge unreachable"
+  // probe verdict is overridden while browsing demonstrably works, but
+  // tunnel (egress) failures stay authoritative.
+  await scenario("live browsing overrides stale unreachable verdict", async (m, ctx) => {
+    let mode = "ok";
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) {
+        if (mode === "tcp") throw new TypeError("Failed to fetch");
+        if (mode === "tunnel") return { ok: false, status: 502, text: async () => "nns-web-egress-failed" };
+        return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      }
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    mode = "tcp";
+    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.degraded === true, "unreachable verdict not blocked");
+    // Chrome just answered the bridge's auth challenge: browsing works.
+    const handler = m.listeners.authRequired[0];
+    await new Promise((res) =>
+      handler({ isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407, requestId: "live-1" }, res));
+    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.degraded === false, "live browsing did not clear the unreachable verdict");
+
+    // Tunnel failures stay authoritative even with recent challenges.
+    mode = "tunnel";
+    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.degraded === true, "tunnel failure cleared by browsing proof");
+    assert(m.state.errorCode === "tunnel", "wrong classification: " + m.state.errorCode);
   });
 
   console.log("Chrome extension state-machine regression tests passed.");

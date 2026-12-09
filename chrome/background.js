@@ -152,7 +152,8 @@ async function healthCheck(profile) {
       `http://${profile.host}:${profile.port}/healthz`,
       { cache: "no-store" }
     );
-    if (response.status === 407) {
+    if (response.status === 407 || response.status === 401 ||
+        response.status === 403) {
       return { ok: false, code: "auth", text: GUIDANCE.auth };
     }
     if (response.status === 502) {
@@ -172,10 +173,13 @@ async function healthCheck(profile) {
 }
 
 async function refreshBadge() {
-  const { connected, connecting, degraded, webrtcOk } = await getState();
+  const { connected, connecting, degraded, webrtcOk, errorCode } = await getState();
   if (connecting) {
     await chrome.action.setBadgeText({ text: "\u2026" });
     await chrome.action.setBadgeBackgroundColor({ color: "#5f6368" });
+  } else if (errorCode === "unprotected") {
+    await chrome.action.setBadgeText({ text: "U" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#d93025" });
   } else if (connected && degraded) {
     await chrome.action.setBadgeText({ text: "!" });
     await chrome.action.setBadgeBackgroundColor({ color: "#e37400" });
@@ -272,8 +276,21 @@ chrome.webRequest.onAuthRequired.addListener(
           password: profile.token,
         },
       });
+      lastAuthChallengeAt = Date.now();
       kickRecover();
-    })().catch(() => callback({}));
+    })().catch(() => {
+      // An exception while handling a challenge for a RECOGNIZED nns-app
+      // endpoint must not fall through to Chrome's native login dialog.
+      const challenger = (details && details.challenger) || {};
+      getState()
+        .then((state) => {
+          const known = (state.profiles || []).some(
+            (p) => p.host === challenger.host && p.port === challenger.port
+          );
+          callback(known ? { cancel: true } : {});
+        })
+        .catch(() => callback({}));
+    });
   },
   { urls: ["<all_urls>"] },
   ["asyncBlocking"]
@@ -289,14 +306,20 @@ chrome.webRequest.onErrorOccurred.addListener((details) => {
 
 // Active browsing just challenged our proxy: re-verify promptly so a stale
 // degraded badge clears as soon as traffic flows again, not only when the
-// 5-minute alarm happens to fire. Debounced to one check per minute.
+// 5-minute alarm happens to fire. Debounced to one check per 15 seconds;
+// `force` bypasses the debounce (used when proxy errors pile up while
+// already blocked).
 let lastRecoverKick = 0;
-function kickRecover() {
+function kickRecover(force = false) {
   const now = Date.now();
-  if (now - lastRecoverKick < 60 * 1000) return;
+  if (!force && now - lastRecoverKick < 15000) return;
   lastRecoverKick = now;
   runExclusive(recoverTask).catch(() => {});
 }
+
+// The last time a proxy auth challenge for OUR gateway was answered with
+// credentials: live proof that Chrome reached the bridge and authenticated.
+let lastAuthChallengeAt = 0;
 
 // --- Connection state machine ---------------------------------------------
 
@@ -421,22 +444,22 @@ async function disconnectTask() {
   await refreshBadge();
 }
 
-// Periodic verification + self-heal. Uses connectedId (never the selection)
-// and never touches the proxy. Revalidates proxy ownership and the WebRTC
-// guard alongside the end-to-end probe.
+// Periodic verification + self-heal. The intended connection lives in
+// connectedId even when ownership is lost (unprotected), so recovery can
+// recognize and re-assert the connection the moment Chrome's effective
+// proxy matches our profile again.
 async function recoverTask(gen) {
   const state = await getState();
   const profile = findProfile(state, state.connectedId);
-  if (!state.connected || !profile) return;
+  if (!profile) return;
 
-  if (!(await proxyMatches(profile))) {
+  const matched = await proxyMatches(profile);
+  if (state.connected && !matched) {
+    // Ownership lost: report unprotected but KEEP the connection intent.
     if (gen !== generation) return;
-    // The proxy is no longer under our control: never claim traffic is
-    // blocked. Report the honest unprotected state instead.
     await chrome.storage.local.set({
       connected: false,
       connecting: false,
-      connectedId: null,
       degraded: false,
       webrtcOk: false,
       errorCode: "unprotected",
@@ -445,18 +468,51 @@ async function recoverTask(gen) {
     await refreshBadge();
     return;
   }
+  if (!state.connected && !matched) {
+    // Still lost: the intent stays; wait for the proxy to come back.
+    return;
+  }
+  // Ownership is (back) under our control: re-assert the connection.
+  if (!state.connected) {
+    await chrome.storage.local.set({
+      connected: true,
+      connecting: false,
+      degraded: false,
+      errorCode: "",
+      lastError: "",
+    });
+    await chrome.alarms.create(RECOVER_ALARM, {
+      periodInMinutes: RECOVER_PERIOD_MINUTES,
+    });
+  }
 
   const webrtcOk = await verifyWebRTC();
   const probe = await healthCheck(profile);
   if (gen !== generation) return;
+  // Live proof trumps a "bridge unreachable" probe verdict: if Chrome just
+  // answered the bridge's auth challenge, the bridge demonstrably answers.
+  // Tunnel (egress) and auth failures stay authoritative regardless.
+  const browsingActive = Date.now() - lastAuthChallengeAt < 120 * 1000;
+  const ok = probe.ok || (browsingActive && probe.code === "tcp");
   await chrome.storage.local.set({
-    degraded: !probe.ok,
+    degraded: !ok,
     webrtcOk,
-    errorCode: probe.code || "",
-    lastError: probe.ok ? "" : probe.text,
+    errorCode: ok ? "" : probe.code || "",
+    lastError: ok ? "" : probe.text,
   });
   await refreshBadge();
 }
+
+// Effective proxy changes (another extension taking over, or restoring
+// our configuration) are picked up immediately instead of waiting for the
+// periodic alarm. Debounced: our own connect() also changes the setting.
+let lastOwnershipCheck = 0;
+chrome.proxy.settings.onChange.addListener(() => {
+  const now = Date.now();
+  if (now - lastOwnershipCheck < 15000) return;
+  lastOwnershipCheck = now;
+  runExclusive(recoverTask).catch(() => {});
+});
 
 // Serialized profile operations (selection/import/removal must not race
 // connection and recovery tasks).
@@ -469,29 +525,34 @@ async function selectProfileTask(gen, id) {
 async function importProfileTask(gen, profile, options = {}) {
   const state = await getState();
   const existing = findProfile(state, profile.id);
-  // Idempotent: an unchanged re-import (service worker restart preload,
-  // repeated installs) must never disturb a running connection.
   if (
     existing &&
     existing.token === profile.token &&
     existing.host === profile.host &&
     existing.port === profile.port
   ) {
+    // Idempotent: an unchanged re-import must never disturb a running
+    // connection.
     if (state.selectedId === null) {
       await chrome.storage.local.set({ selectedId: profile.id });
     }
     return;
   }
-  // User-driven replacement of the CONNECTED profile (e.g. a rotated
-  // token) replaces the credential a live proxy depends on: disconnect
-  // first, then import, so the stored configuration can never diverge
-  // from the applied one.
-  if (
-    options.replaceConnected &&
-    state.connected &&
-    profile.id === state.connectedId
-  ) {
-    await disconnectTask();
+  if (existing && state.connected && profile.id === state.connectedId) {
+    // The CONNECTED profile is being replaced. Credential rotation (same
+    // endpoint) is transactional: update in place and stay connected —
+    // the proxy keeps protecting traffic, and the next auth challenge
+    // uses the new token. An endpoint change means a different gateway:
+    // require an explicit disconnect first.
+    if (existing.host === profile.host && existing.port === profile.port) {
+      const rest = (state.profiles || []).filter((p) => p.id !== profile.id);
+      await chrome.storage.local.set({ profiles: [...rest, profile] });
+      kickRecover();
+      return;
+    }
+    throw new Error(
+      "The connected gateway's endpoint changed: disconnect first, then import."
+    );
   }
   const after = await getState();
   const rest = (after.profiles || []).filter((p) => p.id !== profile.id);
@@ -513,10 +574,15 @@ async function removeProfileTask(gen, id) {
   const rest = (after.profiles || []).filter((p) => p.id !== id);
   const nextSelected =
     after.selectedId === id ? (rest.length ? rest[0].id : null) : after.selectedId;
+  // Tombstone removed profiles so a stale preload.json can never
+  // resurrect them on a later service worker restart.
+  const removed = after.removedProfileIds || [];
+  if (!removed.includes(id)) removed.push(id);
   await chrome.storage.local.set({
     profiles: rest,
     selectedId: nextSelected,
     connectedId: after.connectedId === id ? null : after.connectedId,
+    removedProfileIds: removed,
   });
 }
 
@@ -598,7 +664,7 @@ chrome.proxy.onProxyError.addListener(() => {
     const state = await getState();
     if (!state.connected) return;
     if (gen !== generation) return;
-    kickRecover();
+    kickRecover(state.degraded);
   }).catch(() => {});
 });
 
@@ -616,9 +682,14 @@ async function migrateLegacyState() {
 }
 
 // The install_chrome sideloader copies a .nnsweb bundle into the unpacked
-// extension directory as preload.json. Import it automatically so a
-// fresh install needs no manual bundle import in the popup.
+// extension directory as preload.json. Preload is a ONE-TIME bootstrap:
+// it imports only when the profile has never existed here, and it never
+// overwrites an existing profile (rotated credentials survive) or
+// resurrects a removed one (tombstoned via removedProfileIds).
 async function importPreload() {
+  const state = await getState();
+  const preloaded = await chrome.storage.local.get({ preloadDone: false });
+  if (preloaded.preloadDone) return;
   let data;
   try {
     const response = await fetch(chrome.runtime.getURL("preload.json"), {
@@ -647,22 +718,67 @@ async function importPreload() {
     generation: data.generation ?? 1,
     ca: data.ca ?? "",
   };
+  await chrome.storage.local.set({ preloadDone: true });
+  const current = await getState();
+  if (findProfile(current, profile.id)) return; // never overwrite
+  if ((current.removedProfileIds || []).includes(profile.id)) return; // tombstone
   runExclusive((gen) => importProfileTask(gen, profile)).catch(() => {});
 }
 
-(async () => {
-  // Reconcile a mid-flight connect that a service worker restart killed:
-  // restore the persisted pending profile for the auth handler, and clear
-  // a stale connecting flag that nothing will ever finish.
-  runExclusive(async (gen) => {
-    const stored = await chrome.storage.local.get({ pendingAuth: null });
-    if (stored.pendingAuth) pendingAuthProfile = stored.pendingAuth;
-    const state = await getState();
+// Reconcile the effective proxy after a service worker restart (this runs
+// at every worker initialization — service workers restart constantly, so
+// onStartup alone is not enough):
+//   - a connect that died after setProxy but before the connected write is
+//     completed from the APPLIED proxy, not from stale storage;
+//   - a connect that died mid-verification finishes its probe;
+//   - the recovery alarm is restored, and pending state is cleared only
+//     after reconciliation.
+async function reconcileAfterRestart() {
+  const state = await getState();
+  const stored = await chrome.storage.local.get({ pendingAuth: null });
+  if (stored.pendingAuth) pendingAuthProfile = stored.pendingAuth;
+
+  const profiles = state.profiles || [];
+  let applied = null;
+  for (const profile of profiles) {
+    if (await proxyMatches(profile)) {
+      applied = profile;
+      break;
+    }
+  }
+  if (!applied) {
+    // No profile matches the effective proxy: clear stale transitional
+    // flags and let the normal state machine own what remains.
     if (state.connecting && !state.connected) {
       await chrome.storage.local.set({ connecting: false });
       await refreshBadge();
     }
+    return;
+  }
+
+  // The effective proxy belongs to a known profile: record the connection
+  // and complete whatever verification the dead worker left unfinished.
+  await chrome.storage.local.set({
+    connected: true,
+    connectedId: applied.id,
+    connecting: false,
+  });
+  if (state.selectedId === null) {
+    await chrome.storage.local.set({ selectedId: applied.id });
+  }
+  await chrome.alarms.create(RECOVER_ALARM, {
+    periodInMinutes: RECOVER_PERIOD_MINUTES,
+  });
+  pendingAuthProfile = null;
+  chrome.storage.local.remove("pendingAuth").catch(() => {});
+  await refreshBadge();
+  runExclusive(recoverTask).catch(() => {});
+}
+
+(async () => {
+  runExclusive(async (gen) => {
     await migrateLegacyState();
+    await reconcileAfterRestart();
     await importPreload();
   }).catch(() => {});
   await refreshBadge();

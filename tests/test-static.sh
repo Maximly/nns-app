@@ -192,6 +192,26 @@ grep -Fq 'must never disturb a running connection' "$ROOT/chrome/background.js" 
     echo 'preload import must be idempotent (no disconnect on worker restart)' >&2
     exit 1
 }
+grep -Fq 'reconcileAfterRestart' "$ROOT/chrome/background.js" || {
+    echo 'worker restart must reconcile the effective proxy' >&2
+    exit 1
+}
+grep -Fq 'removedProfileIds' "$ROOT/chrome/background.js" || {
+    echo 'removed profiles must be tombstoned against preload resurrection' >&2
+    exit 1
+}
+grep -Fq 'settings.onChange' "$ROOT/chrome/background.js" || {
+    echo 'proxy ownership changes must be monitored immediately' >&2
+    exit 1
+}
+grep -Fq 'endpoint changed: disconnect first' "$ROOT/chrome/background.js" || {
+    echo 'connected profile replacement must be transactional' >&2
+    exit 1
+}
+grep -Fq 'Actual bytes flowed' "$INSTALLER" || {
+    echo 'health ground truth must require real traffic, not bare TCP connects' >&2
+    exit 1
+}
 grep -Fq 'healthz' "$ROOT/chrome/background.js" || {
     echo 'extension lacks the bridge health check' >&2
     exit 1
@@ -278,8 +298,12 @@ grep -Fq 'recent_success' "$INSTALLER" || {
     echo 'bridge must treat real tunnel traffic as health ground truth' >&2
     exit 1
 }
-grep -Fq 'kickRecover' "$ROOT/chrome/background.js" || {
-    echo 'extension must re-verify promptly when browsing resumes' >&2
+grep -Fq 'lastAuthChallengeAt' "$ROOT/chrome/background.js" || {
+    echo 'answered auth challenges must count as live browsing proof' >&2
+    exit 1
+}
+grep -Fq 'force' "$ROOT/chrome/background.js" | grep -Fq 'kickRecover' || {
+    echo 'proxy errors while blocked must force immediate recovery' >&2
     exit 1
 }
 grep -Fq 'sole arbiter of the blocked state' "$ROOT/chrome/background.js" || {

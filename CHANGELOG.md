@@ -77,7 +77,24 @@ Highlights are grouped by major release series. Individual patch and minor relea
   or fail, proxy-form endpoint failures challenge (407) so the auth
   handler can answer them, losing proxy ownership reports an honest
   UNPROTECTED state instead of claiming traffic is blocked, and a failed
-  WebRTC guard shows a W badge. `/healthz` became an
+  WebRTC guard shows a W badge. Service worker restarts now reconcile the
+  EFFECTIVE proxy with stored state (a worker that died between applying
+  the proxy and recording the connection is completed from the applied
+  configuration, not stale storage), preload is a one-time bootstrap that
+  never overwrites rotated credentials or resurrects removed profiles
+  (tombstoned), replacing the connected profile rotates credentials
+  transactionally without clearing the proxy (endpoint changes require an
+  explicit disconnect), ownership loss keeps the connection intent and is
+  re-asserted the moment chrome.proxy.settings.onChange reports the
+  extension's proxy again, and tunnel health ground truth requires actual
+  bytes to flow (bare TCP connects no longer count). Answered proxy auth
+  challenges count as live proof of bridge reachability: while browsing
+  demonstrably works, a "bridge unreachable" probe verdict is overridden
+  (tunnel and auth failures stay authoritative), recovery re-checks run
+  within 15 seconds of browsing activity, and proxy errors while blocked
+  force an immediate re-check — so a gateway restart shows the honest
+  blocked badge during the outage and clears as soon as traffic flows
+  again. `/healthz` became an
   end-to-end probe: the direct form
   requires the bearer token, and it answers 200 only after a marked
   egress TCP connect, TLS handshake, and HTTP exchange against the

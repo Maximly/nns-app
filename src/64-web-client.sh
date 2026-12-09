@@ -933,6 +933,10 @@ def relay(conn, upstream):
                     conn_eof = True
                 else:
                     upstream_eof = True
+                continue
+            # Actual bytes flowed: only now does the tunnel count as a
+            # proven egress (a bare TCP connect proves nothing).
+            note_success()
 
 
 def connect_target(target, timeout=15):
@@ -1163,7 +1167,6 @@ def handle(tls_conn):
                 log("connect to %s failed: %s" % (target, exc))
                 tls_conn.sendall(RESP_502)
                 return
-            note_success()
             tls_conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         else:
             # Absolute-form proxy request (e.g. curl for http:// URLs through
@@ -1175,7 +1178,6 @@ def handle(tls_conn):
                 log("connect to %s failed: %s" % (target, exc))
                 tls_conn.sendall(RESP_502)
                 return
-            note_success()
             decoded = target.decode("ascii", "replace")
             path = decoded.split("/", 3)[3] if decoded.count("/") >= 3 else ""
             if not path.startswith("/"):
