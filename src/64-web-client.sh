@@ -786,7 +786,7 @@ def note_success():
         LAST_SUCCESS = time.time()
 
 
-def recent_success(window=300):
+def recent_success(window=120):
     with LAST_SUCCESS_LOCK:
         return (time.time() - LAST_SUCCESS) < window
 
@@ -1124,7 +1124,10 @@ def handle(tls_conn):
             if endpoint_ok:
                 send_health_response(tls_conn)
             else:
-                tls_conn.sendall(RESP_403)
+                # Proxy-form requests must challenge (407) so Chrome's
+                # onAuthRequired handler can supply credentials; direct
+                # management requests are simply forbidden (403).
+                tls_conn.sendall(RESP_407 if normalized_from_absolute else RESP_403)
             return
         if method == b"POST" and target == b"/register":
             if endpoint_ok:
@@ -1132,7 +1135,7 @@ def handle(tls_conn):
                 send_json_response(tls_conn, b"HTTP/1.1 200 OK",
                                    {"ok": True, "expires_in": SESSION_TTL})
             else:
-                tls_conn.sendall(RESP_403)
+                tls_conn.sendall(RESP_407 if normalized_from_absolute else RESP_403)
             return
 
         if len(parts) < 3 or (method != b"CONNECT" and not target.startswith(b"http://")):

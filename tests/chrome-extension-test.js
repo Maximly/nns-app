@@ -60,6 +60,8 @@ function makeChrome() {
     installed: [],
     proxyError: [],
     authRequired: [],
+    completed: [],
+    errorOccurred: [],
   };
 
   const chrome = {
@@ -105,6 +107,16 @@ function makeChrome() {
       onAuthRequired: {
         addListener(fn) {
           listeners.authRequired.push(fn);
+        },
+      },
+      onCompleted: {
+        addListener(fn) {
+          listeners.completed.push(fn);
+        },
+      },
+      onErrorOccurred: {
+        addListener(fn) {
+          listeners.errorOccurred.push(fn);
         },
       },
     },
@@ -459,15 +471,17 @@ async function main() {
     assert(m.state.degraded === true, "failed switch not marked degraded");
   });
 
-  // 12c. Initial-auth race: a challenge arriving between proxy application
-  // and the connected/connectedId write is answered by the pending profile.
+  // 12c. Initial-auth race: a challenge arriving after the proxy is
+  // applied but before connected/connectedId is written is answered by
+  // the pending profile.
   await scenario("pending profile answers early auth challenge", async (m, ctx) => {
     let release;
-    const gate = new Promise((r) => (release = r));
-    const origSet = m.chrome.proxy.settings.set;
-    m.chrome.proxy.settings.set = async (detail) => {
-      await gate;
-      return origSet(detail);
+    let getCalls = 0;
+    const origGet = m.chrome.proxy.settings.get;
+    m.chrome.proxy.settings.get = async () => {
+      getCalls += 1;
+      if (getCalls === 1) await new Promise((r) => (release = r));
+      return origGet();
     };
     ctx.fetch = async (url) => {
       if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
@@ -476,6 +490,7 @@ async function main() {
     await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
     const connecting = send(m.listeners, "connect");
     await new Promise((r) => setTimeout(r, 20));
+    // The proxy is applied but connectedId is not yet recorded.
     const handler = m.listeners.authRequired[0];
     const r = await new Promise((res) =>
       handler({ isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407, requestId: "early" }, res));
@@ -542,6 +557,10 @@ async function main() {
     await answer(mine);
     r = await answer(mine);
     assert(r.cancel === true, "retry cap not enforced");
+    // A completed request clears its retry state: the next challenge starts over.
+    m.listeners.completed[0]({ requestId: "req-1" });
+    r = await answer(mine);
+    assert(r.authCredentials && !r.cancel, "completed request kept its retry count");
   });
 
   // 16. A single proxy error is noise: the end-to-end health check alone
@@ -566,6 +585,87 @@ async function main() {
     m.listeners.alarm[0]({ name: "nns-web-recover" });
     await new Promise((r) => setTimeout(r, 40));
     assert(m.state.degraded === true, "failing health check did not block");
+
+    // Lost proxy ownership: never claim blocked — report unprotected.
+    healthy = true;
+    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    await new Promise((r) => setTimeout(r, 40));
+    m.proxy.levelOfControl = "controlled_by_other_extension";
+    m.listeners.alarm[0]({ name: "nns-web-recover" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.connected === false, "ownership loss still reported connected");
+    assert(m.state.errorCode === "unprotected", "ownership loss not unprotected: " + m.state.errorCode);
+  });
+
+  // 17. Persisted pending profile survives a service worker restart.
+  await scenario("pending profile survives worker restart", async (m, ctx) => {
+    ctx.fetch = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    m.proxy.levelOfControl = "controlled_by_this_extension";
+    m.proxy.value = {
+      mode: "fixed_servers",
+      rules: { singleProxy: { scheme: "https", host: "127.0.0.1", port: 45000 } },
+    };
+    await m.chrome.storage.local.set({
+      profiles: [PROFILE],
+      selectedId: PROFILE.id,
+      pendingAuth: PROFILE,
+      connecting: true,
+      connected: false,
+    });
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert(m.state.connecting === false, "stale connecting flag not reconciled");
+    const handler = m.listeners.authRequired[m.listeners.authRequired.length - 1];
+    const r = await new Promise((res) =>
+      handler({ isProxy: true, challenger: { host: "127.0.0.1", port: 45000 }, statusCode: 407, requestId: "post-restart" }, res));
+    assert(r.authCredentials && r.authCredentials.username === "browser",
+      "persisted pending profile did not answer after restart");
+  });
+
+  // 18. Service worker restart with an unchanged preload must NOT clear the
+  // proxy or disconnect (fail-closed across worker restarts).
+  await scenario("unchanged preload never disconnects", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.includes("preload.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            format: "nnsweb",
+            gateway: "gw",
+            client: "browser",
+            endpoint: { host: "127.0.0.1", port: 45000 },
+            auth: { username: "browser", token: "tok" },
+            generation: 1,
+          }),
+        };
+      }
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    const clearsBefore = m.proxy.clearCalls;
+    vm.runInContext(BG, vm.createContext({
+      chrome: m.chrome,
+      fetch: ctx.fetch,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      console,
+    }), { filename: "background.js" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert(m.proxy.clearCalls === clearsBefore, "worker restart preload cleared the proxy");
+    assert(m.state.connected === true, "worker restart preload disconnected");
   });
 
   console.log("Chrome extension state-machine regression tests passed.");

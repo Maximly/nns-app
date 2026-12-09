@@ -25,9 +25,13 @@ function validBundle(data) {
 function statusText(state) {
   const selected = findProfile(state.profiles, state.selectedId);
   const connected = findProfile(state.profiles, state.connectedId);
-  if (!selected) return "Import an .nnsweb profile to start.";
+  if (state.errorCode === "unprotected" && !state.connected) {
+    return `UNPROTECTED\n${state.lastError || ""}`;
+  }
+  if (!selected && !connected) return "Import an .nnsweb profile to start.";
   if (state.connecting) {
-    return `Connecting \u2192 ${selected.host}:${selected.port}\nVerifying the tunnel end to end\u2026`;
+    const target = selected || connected;
+    return `Connecting \u2192 ${target.host}:${target.port}\nVerifying the tunnel end to end\u2026`;
   }
   if (state.connected && state.degraded) {
     const hint =
@@ -37,14 +41,15 @@ function statusText(state) {
     return `Bridge blocked \u00b7 ${connected.host}:${connected.port}\n${hint}`;
   }
   if (state.connected) {
-    const guard = state.webrtcOk ? "" : `\nWarning: ${state.lastError || "WebRTC leak guard is not in effect \u2014 your real IP may leak."}`;
+    const guard = state.webrtcOk ? "" : "\nWarning: WebRTC leak guard is not in effect \u2014 your real IP may leak.";
     const line = `Connected \u2192 ${connected.host}:${connected.port} (generation ${connected.generation})`;
-    const note =
-      state.selectedId === state.connectedId
-        ? "\nBrowser traffic only; other applications are unaffected."
-        : `\nSelected profile ${selected.name} is not connected yet \u2014 press Connect to switch.`;
+    const note = selected && selected.id !== state.connectedId
+      ? `\nSelected profile ${selected.name} is not connected yet \u2014 press Connect to switch.`
+      : "\nBrowser traffic only; other applications are unaffected.";
     return line + note + guard;
   }
+  // Disconnected; the connected gateway may still be shown independently
+  // of the selection, but with nothing applied the selection is the story.
   return `Disconnected \u00b7 ${selected.host}:${selected.port}\n` +
     "Browser traffic only; other applications are unaffected.";
 }
@@ -155,7 +160,11 @@ $("file").addEventListener("change", async (event) => {
     generation: data.generation ?? 1,
     ca: data.ca ?? "",
   };
-  const result = await chrome.runtime.sendMessage({ type: "importProfile", profile });
+  const result = await chrome.runtime.sendMessage({
+    type: "importProfile",
+    profile,
+    replaceConnected: true,
+  });
   if (!result.ok) {
     $("status").textContent = `Import failed: ${result.error}`;
     return;

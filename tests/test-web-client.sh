@@ -519,10 +519,11 @@ fi
 strict_body=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
     -U "browser:$token" --proxy-insecure "http://127.0.0.1:$http_port/payload.txt")
 [[ "$strict_body" == nns-web-payload ]] || fail "strict basic tunnel mismatch: $strict_body"
-# Tunneled healthz without credentials is refused (strict endpoints too).
+# Tunneled healthz without credentials must CHALLENGE (407), so Chrome's
+# onAuthRequired handler can supply credentials — never a plain 403.
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
     -x "https://127.0.0.1:$port" --proxy-insecure "http://127.0.0.1:$port/healthz")
-[[ "$code" == 403 ]] || fail "strict healthz without credentials returned $code"
+[[ "$code" == 407 ]] || fail "strict healthz without credentials returned $code (want 407)"
 # Tunneled healthz with the credential works end to end.
 strict_health=$(curl -fsS --max-time 15 -x "https://127.0.0.1:$port" \
     -U "browser:$token" --proxy-insecure "http://127.0.0.1:$port/healthz")

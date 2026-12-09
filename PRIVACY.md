@@ -53,6 +53,11 @@ The extension uses the following permissions:
 - **proxy:** Configures browser traffic routing through the selected gateway.
 - **privacy:** Configures WebRTC IP handling to reduce the risk of proxy bypass.
 - **storage:** Stores connection profiles and extension settings locally.
+- **alarms:** Schedules periodic connectivity verification and automatic recovery.
+- **webRequest / webRequestAuthProvider:** Answers proxy authentication challenges automatically with the credentials of the user-selected gateway, so no login dialog appears and no IP-based session authorization is used. The handler answers only challenges from the configured nns-app gateway (verified host, port and effective proxy configuration); website authentication challenges and other proxies are never touched. No browsing activity is read, recorded, or analyzed.
+- **Host access (HTTP/HTTPS):** Required so the extension can observe proxy authentication challenges for requests routed through the user-selected gateway. Credentials are supplied exclusively to the configured gateway's proxy endpoint and are never sent to destination websites.
+
+The extension does not use the `webRequest` APIs to monitor, record, or analyze browsing activity or website content.
 
 ## Chrome Web Store Limited Use compliance
 

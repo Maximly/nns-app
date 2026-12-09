@@ -172,6 +172,26 @@ grep -Fq 'canary_insecure' "$INSTALLER" || {
     echo 'canary TLS verification must default to on (opt-out only)' >&2
     exit 1
 }
+grep -Fq 'RESP_407 if normalized_from_absolute' "$INSTALLER" || {
+    echo 'proxy-form endpoint failures must challenge (407), not 403' >&2
+    exit 1
+}
+grep -Fq 'UNPROTECTED' "$ROOT/chrome/background.js" || {
+    echo 'honest unprotected state missing for lost proxy ownership' >&2
+    exit 1
+}
+grep -Fq 'pendingAuth' "$ROOT/chrome/background.js" || {
+    echo 'pending connection state must be persisted across worker restarts' >&2
+    exit 1
+}
+grep -Fq 'chrome.webRequest.onCompleted' "$ROOT/chrome/background.js" || {
+    echo 'auth retry state must be cleaned up when requests complete' >&2
+    exit 1
+}
+grep -Fq 'must never disturb a running connection' "$ROOT/chrome/background.js" || {
+    echo 'preload import must be idempotent (no disconnect on worker restart)' >&2
+    exit 1
+}
 grep -Fq 'healthz' "$ROOT/chrome/background.js" || {
     echo 'extension lacks the bridge health check' >&2
     exit 1

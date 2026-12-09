@@ -42,9 +42,10 @@ FEATURES
 
 - Import .nnsweb profiles (gateway, client, generation, endpoint, token).
 - Multiple profiles, one active at a time; switch in two clicks.
-- No proxy login dialog: the extension registers a token session at the
-  bridge before connecting (Chrome's native proxy login remains only as a
-  fallback; the popup copies the token if ever needed).
+- No proxy login dialog, ever: the extension answers Chrome's proxy
+  authentication challenges automatically with the profile's credential
+  (webRequestAuthProvider), so every tunnel proves possession of the
+  credential — no IP-based session authorization.
 - ON/OFF badge and live status with health checks; the extension re-checks
   the bridge periodically and reconnects automatically when it returns.
 - No background activity while disconnected.
@@ -78,8 +79,16 @@ PERMISSIONS EXPLAINED
 - storage: keep imported profiles and connection state locally in Chrome.
   Nothing leaves the browser except browsing traffic, which goes to your
   gateway.
-- alarms: refresh the bridge session periodically and re-check the bridge
-  so a recovered gateway reconnects without user action.
+- alarms: re-check the bridge periodically so a recovered gateway
+  reconnects without user action.
+- webRequest + webRequestAuthProvider: answer the gateway's proxy
+  authentication challenges automatically with the profile's credential.
+  The handler answers only challenges from the configured gateway and
+  never inspects, records or analyzes browsing activity; website logins
+  and other proxies are untouched.
+- Host access (http/https): required to observe the gateway's proxy
+  authentication challenges for tunneled requests. Credentials go only to
+  the gateway, never to websites.
 
 FAQ
 
@@ -89,10 +98,10 @@ certificate on the gateway, or add the bundle's certificate to your OS
 trust store, then retry.
 
 Q: A login dialog asks for proxy credentials.
-A: Normally no dialog appears: the extension registers a session at the
-bridge with the bundle token. If the bridge cannot accept registration,
-Chrome falls back to its native proxy login — enter the client name and
-the token shown in the popup once; Chrome caches it.
+A: With Chrome 124+ no dialog appears: the extension answers the
+gateway's authentication challenge automatically. If the dialog still
+appears, the credential was rejected — re-import the current .nnsweb
+bundle (the token may have been rotated) and connect again.
 
 Q: Does it hide my IP from the gateway?
 A: No. The gateway is the exit and terminates the proxy TLS; it can see
@@ -101,7 +110,9 @@ yours.
 
 Q: What happens if the gateway goes offline?
 A: Browser traffic stops until it returns or you disconnect. The design
-fails closed; it never leaks around the tunnel.
+fails closed; it never leaks around the tunnel. If another extension takes
+over Chrome's proxy settings, the popup says UNPROTECTED instead of
+claiming traffic is blocked.
 
 Open source, GPL-3.0-or-later. The gateway server software and the
 extension sources live in the nns-app repository; issues and contributions

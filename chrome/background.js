@@ -46,6 +46,10 @@ const GUIDANCE = {
   proxy: "Chrome is not using the requested proxy configuration (usually " +
     "another proxy extension holds control; disable it in " +
     "chrome://extensions).",
+  unprotected: "UNPROTECTED \u2014 Chrome's proxy is no longer under " +
+    "nns-app control; traffic may bypass the tunnel and go direct. " +
+    "Re-enable the extension's control (check chrome://extensions for " +
+    "conflicting proxy extensions) and press Connect.",
   webrtc: "The WebRTC leak guard could not be verified \u2014 your real IP " +
     "may leak around the tunnel. Disable other extensions that control " +
     "privacy settings or disconnect.",
@@ -168,12 +172,16 @@ async function healthCheck(profile) {
 }
 
 async function refreshBadge() {
-  const { connected, connecting, degraded } = await getState();
+  const { connected, connecting, degraded, webrtcOk } = await getState();
   if (connecting) {
     await chrome.action.setBadgeText({ text: "\u2026" });
     await chrome.action.setBadgeBackgroundColor({ color: "#5f6368" });
   } else if (connected && degraded) {
     await chrome.action.setBadgeText({ text: "!" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#e37400" });
+  } else if (connected && !webrtcOk) {
+    // Connected but the WebRTC leak guard is not in effect: warn.
+    await chrome.action.setBadgeText({ text: "W" });
     await chrome.action.setBadgeBackgroundColor({ color: "#e37400" });
   } else if (connected) {
     await chrome.action.setBadgeText({ text: "ON" });
@@ -185,11 +193,13 @@ async function refreshBadge() {
 }
 
 // --- Automatic proxy authentication ---------------------------------------
-// Chrome's 407 challenges are answered with the profile Chrome is actually
-// configured to use. Rejections repeat the SAME requestId, so retries are
-// counted per request; distinct requests (normal browsing) never trip the
-// cap. The pending profile covers the race between applying the proxy and
-// recording connected/connectedId.
+// Chrome's 407 challenges are answered with the profile whose endpoint
+// matches the challenger (connected or pending — during a switch the
+// pending one must win for the new gateway) and which is VERIFIED to be
+// the effective HTTPS proxy. Rejections repeat the SAME requestId, so
+// retries are counted per request; distinct requests (normal browsing)
+// never trip the cap. The pending profile is persisted so a service
+// worker restart does not orphan a mid-flight connect.
 const AUTH_RETRY_LIMIT = 3;
 const AUTH_RETRY_WINDOW_MS = 10 * 60 * 1000;
 const authRetries = new Map(); // requestId -> { count, since }
@@ -218,6 +228,7 @@ function nextAuthRetryCount(details) {
 function resetAuthFailures() {
   authRetries.clear();
   pendingAuthProfile = null;
+  chrome.storage.local.remove("pendingAuth").catch(() => {});
 }
 
 chrome.webRequest.onAuthRequired.addListener(
@@ -229,20 +240,26 @@ chrome.webRequest.onAuthRequired.addListener(
       }
       const challenger = details.challenger || {};
       const state = await getState();
-      const profile =
-        findProfile(state, state.connectedId) || pendingAuthProfile;
-      if (
-        !profile ||
-        challenger.host !== profile.host ||
-        challenger.port !== profile.port
-      ) {
+      const candidates = [];
+      const connected = findProfile(state, state.connectedId);
+      if (connected) candidates.push(connected);
+      if (pendingAuthProfile && pendingAuthProfile.id !== (connected && connected.id)) {
+        candidates.push(pendingAuthProfile);
+      }
+      // Match the challenger against every candidate: during a switch the
+      // pending profile must answer the new gateway's challenges even
+      // before connectedId is updated.
+      const profile = candidates.find(
+        (p) => p.host === challenger.host && p.port === challenger.port
+      );
+      if (!profile) {
         callback({}); // not our proxy: leave the challenge to Chrome
         return;
       }
-      // Supply credentials only when Chrome is actually using this profile
-      // as its HTTPS proxy (or is about to: the pending case).
-      if (state.connected && !(await proxyMatches(profile))) {
-        callback({});
+      // Supply credentials only when this profile is (or is becoming) the
+      // effective HTTPS proxy; otherwise cancel rather than feed a dialog.
+      if (!(await proxyMatches(profile))) {
+        callback({ cancel: true });
         return;
       }
       if (nextAuthRetryCount(details) > AUTH_RETRY_LIMIT) {
@@ -261,6 +278,14 @@ chrome.webRequest.onAuthRequired.addListener(
   { urls: ["<all_urls>"] },
   ["asyncBlocking"]
 );
+
+// Retry state must not survive the request it belongs to.
+chrome.webRequest.onCompleted.addListener((details) => {
+  if (details && details.requestId) authRetries.delete(details.requestId);
+}, { urls: ["<all_urls>"] });
+chrome.webRequest.onErrorOccurred.addListener((details) => {
+  if (details && details.requestId) authRetries.delete(details.requestId);
+}, { urls: ["<all_urls>"] });
 
 // Active browsing just challenged our proxy: re-verify promptly so a stale
 // degraded badge clears as soon as traffic flows again, not only when the
@@ -312,6 +337,7 @@ async function connectTask(gen) {
   await refreshBadge();
 
   pendingAuthProfile = profile;
+  await chrome.storage.local.set({ pendingAuth: profile });
   try {
     await setProxy(profile);
     const applied = await proxyMatches(profile);
@@ -366,6 +392,7 @@ async function connectTask(gen) {
     throw error;
   } finally {
     pendingAuthProfile = null;
+    chrome.storage.local.remove("pendingAuth").catch(() => {});
   }
 }
 
@@ -404,11 +431,16 @@ async function recoverTask(gen) {
 
   if (!(await proxyMatches(profile))) {
     if (gen !== generation) return;
+    // The proxy is no longer under our control: never claim traffic is
+    // blocked. Report the honest unprotected state instead.
     await chrome.storage.local.set({
-      degraded: true,
+      connected: false,
+      connecting: false,
+      connectedId: null,
+      degraded: false,
       webrtcOk: false,
-      errorCode: "proxy",
-      lastError: GUIDANCE.proxy,
+      errorCode: "unprotected",
+      lastError: GUIDANCE.unprotected,
     });
     await refreshBadge();
     return;
@@ -434,12 +466,31 @@ async function selectProfileTask(gen, id) {
   await chrome.storage.local.set({ selectedId: id });
 }
 
-async function importProfileTask(gen, profile) {
+async function importProfileTask(gen, profile, options = {}) {
   const state = await getState();
-  // Re-importing the CONNECTED profile (e.g. a rotated token) replaces the
-  // credential a live proxy depends on: disconnect first, then import, so
-  // the stored configuration can never diverge from the applied one.
-  if (state.connected && profile.id === state.connectedId) {
+  const existing = findProfile(state, profile.id);
+  // Idempotent: an unchanged re-import (service worker restart preload,
+  // repeated installs) must never disturb a running connection.
+  if (
+    existing &&
+    existing.token === profile.token &&
+    existing.host === profile.host &&
+    existing.port === profile.port
+  ) {
+    if (state.selectedId === null) {
+      await chrome.storage.local.set({ selectedId: profile.id });
+    }
+    return;
+  }
+  // User-driven replacement of the CONNECTED profile (e.g. a rotated
+  // token) replaces the credential a live proxy depends on: disconnect
+  // first, then import, so the stored configuration can never diverge
+  // from the applied one.
+  if (
+    options.replaceConnected &&
+    state.connected &&
+    profile.id === state.connectedId
+  ) {
     await disconnectTask();
   }
   const after = await getState();
@@ -494,7 +545,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: true });
         break;
       case "importProfile":
-        await runExclusive((gen) => importProfileTask(gen, message.profile));
+        await runExclusive((gen) =>
+          importProfileTask(gen, message.profile, {
+            replaceConnected: Boolean(message.replaceConnected),
+          })
+        );
         sendResponse({ ok: true });
         break;
       case "removeProfile":
@@ -596,7 +651,17 @@ async function importPreload() {
 }
 
 (async () => {
+  // Reconcile a mid-flight connect that a service worker restart killed:
+  // restore the persisted pending profile for the auth handler, and clear
+  // a stale connecting flag that nothing will ever finish.
   runExclusive(async (gen) => {
+    const stored = await chrome.storage.local.get({ pendingAuth: null });
+    if (stored.pendingAuth) pendingAuthProfile = stored.pendingAuth;
+    const state = await getState();
+    if (state.connecting && !state.connected) {
+      await chrome.storage.local.set({ connecting: false });
+      await refreshBadge();
+    }
     await migrateLegacyState();
     await importPreload();
   }).catch(() => {});

@@ -70,7 +70,14 @@ Highlights are grouped by major release series. Individual patch and minor relea
   verifies canary certificates against the system CA store
   (`WEB_CANARY_INSECURE=1` opts out for self-signed test canaries), and
   individual proxy errors no longer flip the badge: the end-to-end health
-  check alone arbitrates the blocked state. `/healthz` became an
+  check alone arbitrates the blocked state. Service worker restarts are
+  fail-closed: an unchanged preload import never disturbs a running
+  connection, the pending connect profile is persisted and reconciled
+  after a restart, auth retry state is cleaned up when requests complete
+  or fail, proxy-form endpoint failures challenge (407) so the auth
+  handler can answer them, losing proxy ownership reports an honest
+  UNPROTECTED state instead of claiming traffic is blocked, and a failed
+  WebRTC guard shows a W badge. `/healthz` became an
   end-to-end probe: the direct form
   requires the bearer token, and it answers 200 only after a marked
   egress TCP connect, TLS handshake, and HTTP exchange against the
