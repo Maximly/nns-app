@@ -103,8 +103,8 @@ Highlights are grouped by major release series. Individual patch and minor relea
   start, every ownership transition is processed immediately, and preload
   imports the profile and completion flag in a single atomic storage
   write. Proxy conflicts with other VPN extensions are now named
-  explicitly on connect ("another proxy/VPN extension, for example
-  DotVPN, controls Chrome's proxy — disable it and press Connect"), the
+  explicitly on connect ("another proxy/VPN extension controls Chrome's
+  proxy — disable it and press Connect"), the
   popup watches every background call and reports a dead or hung service
   worker instead of silently dead buttons, and restart verification is
   bounded so a stalled health fetch can never hold the worker hostage.

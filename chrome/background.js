@@ -44,9 +44,9 @@ const GUIDANCE = {
     "gateway's exit is failing (upstream tunnel down or data plane broken " +
     "on the gateway). Check the gateway's upstream app and data plane.",
   proxy: "Chrome is not using the requested proxy configuration. " +
-    "Another proxy/VPN extension (for example DotVPN) is controlling " +
-    "Chrome's proxy settings — Chrome allows only one winner. Disable the " +
-    "conflicting extension in chrome://extensions and press Connect again.",
+    "Another proxy/VPN extension is controlling Chrome's proxy settings — " +
+    "Chrome allows only one winner. Disable the conflicting extension in " +
+    "chrome://extensions and press Connect again.",
   unprotected: "UNPROTECTED \u2014 Chrome's proxy is no longer under " +
     "nns-app control; traffic may bypass the tunnel and go direct. " +
     "Re-enable the extension's control (check chrome://extensions for " +
@@ -450,7 +450,7 @@ async function connectTask(gen) {
         ? profile.id
         : oldStillApplied
           ? wasId
-          : wasId,
+          : profile.id, // keep the intent: recovery/reclaim target this profile
       degraded: actuallyConnected,
       webrtcOk: false,
       errorCode: appliedNow ? "tunnel" : "proxy",
@@ -642,32 +642,49 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // re-assertion from both sides would ping-pong the setting forever.
 async function reclaimTask(gen) {
   const state = await getState();
-  const profile = findProfile(state, state.connectedId);
+  const profile =
+    findProfile(state, state.connectedId) ||
+    findProfile(state, state.selectedId);
   if (!profile) throw new Error("No profile to reclaim.");
-  try {
-    await setProxy(profile);
-  } catch (error) {
-    throw new Error(
-      `Chrome refused the proxy write: ${String((error && error.message) || error)}. ${GUIDANCE.proxy}`
-    );
+  // Reclaim may have to out-write a competing extension that re-asserts
+  // its own configuration: retry at widening intervals so a one-shot
+  // re-assert burst dies down before the next attempt. A continuously
+  // re-asserting opponent cannot be beaten from inside Chrome — that
+  // case is reported honestly below.
+  const RETRY_DELAYS_MS = [0, 1000, 3000];
+  let lastWriteError = "";
+  for (let attempt = 0; attempt < RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
+    }
+    try {
+      await setProxy(profile);
+    } catch (error) {
+      lastWriteError = String((error && error.message) || error);
+    }
+    if (await proxyMatches(profile)) {
+      const webrtcOk = await verifyWebRTC();
+      await chrome.storage.local.set({
+        connected: true,
+        connectedId: profile.id,
+        connecting: false,
+        degraded: false,
+        webrtcOk,
+        errorCode: "",
+        lastError: "",
+      });
+      await chrome.alarms.create(RECOVER_ALARM, {
+        periodInMinutes: RECOVER_PERIOD_MINUTES,
+      });
+      await refreshBadge();
+      kickRecover();
+      return;
+    }
   }
-  if (!(await proxyMatches(profile))) {
-    throw new Error(GUIDANCE.proxy);
-  }
-  const webrtcOk = await verifyWebRTC();
-  await chrome.storage.local.set({
-    connected: true,
-    connecting: false,
-    degraded: false,
-    webrtcOk,
-    errorCode: "",
-    lastError: "",
-  });
-  await chrome.alarms.create(RECOVER_ALARM, {
-    periodInMinutes: RECOVER_PERIOD_MINUTES,
-  });
-  await refreshBadge();
-  kickRecover();
+  const detail = lastWriteError ? ` Chrome refused the write: ${lastWriteError}.` : "";
+  throw new Error(
+    `${GUIDANCE.proxy}${detail} If the conflict persists after retries, the other extension is actively re-asserting control — disable it and try again.`
+  );
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {

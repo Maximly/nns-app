@@ -67,6 +67,12 @@ function statusText(state) {
     return `UNPROTECTED\n${state.lastError || ""}`;
   }
   if (!selected && !connected) return "Import an .nnsweb profile to start.";
+  if (!state.connected && !state.connecting) {
+    // A failed connect is never silent: render the stored failure reason.
+    if (state.errorCode && state.lastError) {
+      return `Connect failed\n${state.lastError}`;
+    }
+  }
   if (state.connecting) {
     const target = selected || connected;
     return `Connecting \u2192 ${target.host}:${target.port}\nVerifying the tunnel end to end\u2026`;
@@ -115,7 +121,9 @@ async function load() {
   $("status").textContent = statusText(state);
   $("user").textContent = credential ? credential.username : "\u2014";
   $("copy").disabled = !credential;
-  const reclaiming = state.errorCode === "unprotected" && state.connectedId;
+  const reclaiming =
+    (state.errorCode === "unprotected" || state.errorCode === "proxy") &&
+    (state.connectedId || state.selectedId);
   $("connect").textContent = reclaiming
     ? "Reclaim proxy"
     : state.connected && state.selectedId !== state.connectedId
@@ -166,11 +174,16 @@ $("profile").addEventListener("change", async () => {
 $("connect").addEventListener("click", async () => {
   const state = await sendMessage({ type: "state" });
   const type =
-    state.errorCode === "unprotected" && state.connectedId
+    (state.errorCode === "unprotected" || state.errorCode === "proxy") &&
+    (state.connectedId || state.selectedId)
       ? "reclaimProxy"
       : "connect";
   const result = await sendMessage({ type });
-  if (!result.ok) $("status").textContent = `Error: ${result.error}`;
+  if (!result.ok) {
+    // Show the actual failure; do NOT re-render over it.
+    $("status").textContent = `Error: ${result.error}`;
+    return;
+  }
   await load();
 });
 

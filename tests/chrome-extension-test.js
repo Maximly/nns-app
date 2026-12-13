@@ -42,6 +42,7 @@ function makeChrome() {
     setCalls: 0,
     clearCalls: 0,
     setFail: false,
+    setFailOnce: false,
   };
   const webrtc = {
     value: "default",
@@ -84,6 +85,10 @@ function makeChrome() {
     proxy: {
       settings: {
         async set(detail) {
+          if (proxy.setFailOnce) {
+            proxy.setFailOnce = false;
+            throw new Error("controlled by another extension");
+          }
           if (proxy.setFail) throw new Error("controlled by another extension");
           proxy.setCalls += 1;
           proxy.levelOfControl = "controlled_by_this_extension";
@@ -1081,6 +1086,46 @@ async function main() {
     assert(resp.ok, "reclaim failed: " + JSON.stringify(resp));
     assert(m.state.connected === true, "reclaim did not reconnect");
     assert(m.state.errorCode === "", "reclaim left an error: " + m.state.errorCode);
+    assert(m.proxy.levelOfControl === "controlled_by_this_extension", "proxy not reclaimed");
+  });
+
+  // 32. Fresh connect against a competing proxy extension: the failure is
+  // surfaced (errorCode proxy), the intent is kept, and Reclaim recovers.
+  await scenario("fresh connect conflict keeps intent and reclaims", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    m.proxy.setFail = true;
+    const resp = await send(m.listeners, "connect");
+    assert(resp.ok === false, "conflicted connect should fail");
+    assert(m.state.errorCode === "proxy", "conflict not classified: " + m.state.errorCode);
+    assert(m.state.connectedId === PROFILE.id, "connection intent lost on conflict");
+    m.proxy.setFail = false;
+    const reclaim = await send(m.listeners, "reclaimProxy");
+    assert(reclaim.ok, "reclaim failed: " + JSON.stringify(reclaim));
+    assert(m.state.connected === true, "reclaim did not connect");
+    assert(m.state.errorCode === "", "reclaim left an error: " + m.state.errorCode);
+  });
+
+  // 33. Reclaim retries: a competing extension re-asserts once, and the
+  // second write wins it back.
+  await scenario("reclaim retries past one re-assert", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    m.proxy.levelOfControl = "controlled_by_other_extensions";
+    m.listeners.settingsChanged[0]();
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.errorCode === "unprotected", "not unprotected");
+    m.proxy.setFailOnce = true; // the opponent re-asserts once
+    const resp = await send(m.listeners, "reclaimProxy");
+    assert(resp.ok, "reclaim with retries failed: " + JSON.stringify(resp));
+    assert(m.state.connected === true, "retried reclaim did not connect");
     assert(m.proxy.levelOfControl === "controlled_by_this_extension", "proxy not reclaimed");
   });
 
