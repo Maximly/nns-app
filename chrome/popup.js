@@ -3,6 +3,44 @@
 
 const $ = (id) => document.getElementById(id);
 
+// Every background call is watched: a dead or hung service worker must
+// surface as a message, never as silently dead buttons.
+function sendMessage(payload, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        ok: false,
+        error:
+          "The extension service worker is not responding. Open " +
+          "chrome://extensions, click Reload on the nns-app card, then " +
+          "reopen this popup.",
+      });
+    }, timeoutMs);
+    const finish = (resp) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(resp);
+    };
+    try {
+      chrome.runtime.sendMessage(payload).then(finish).catch((error) =>
+        finish({
+          ok: false,
+          error:
+            "Worker unreachable (" +
+            String((error && error.message) || error) +
+            "). Click Reload on chrome://extensions.",
+        })
+      );
+    } catch (error) {
+      finish({ ok: false, error: String(error) });
+    }
+  });
+}
+
 function findProfile(profiles, id) {
   return (profiles || []).find((p) => p.id === id);
 }
@@ -55,7 +93,7 @@ function statusText(state) {
 }
 
 async function load() {
-  const state = await chrome.runtime.sendMessage({ type: "state" });
+  const state = await sendMessage({ type: "state" });
   const profiles = state.profiles || [];
 
   const select = $("profile");
@@ -77,8 +115,10 @@ async function load() {
   $("status").textContent = statusText(state);
   $("user").textContent = credential ? credential.username : "\u2014";
   $("copy").disabled = !credential;
-  $("connect").textContent =
-    state.connected && state.selectedId !== state.connectedId
+  const reclaiming = state.errorCode === "unprotected" && state.connectedId;
+  $("connect").textContent = reclaiming
+    ? "Reclaim proxy"
+    : state.connected && state.selectedId !== state.connectedId
       ? "Switch to selected"
       : "Connect";
 
@@ -93,7 +133,7 @@ async function load() {
     activate.textContent = p.name;
     activate.addEventListener("click", async (event) => {
       event.preventDefault();
-      await chrome.runtime.sendMessage({ type: "selectProfile", id: p.id });
+      await sendMessage({ type: "selectProfile", id: p.id });
       await load();
     });
 
@@ -102,7 +142,7 @@ async function load() {
     remove.textContent = "remove";
     remove.addEventListener("click", async (event) => {
       event.preventDefault();
-      const result = await chrome.runtime.sendMessage({ type: "removeProfile", id: p.id });
+      const result = await sendMessage({ type: "removeProfile", id: p.id });
       if (!result.ok) $("status").textContent = `Cannot remove profile: ${result.error}`;
       await load();
     });
@@ -115,7 +155,7 @@ async function load() {
 }
 
 $("profile").addEventListener("change", async () => {
-  const result = await chrome.runtime.sendMessage({
+  const result = await sendMessage({
     type: "selectProfile",
     id: $("profile").value || null,
   });
@@ -124,13 +164,18 @@ $("profile").addEventListener("change", async () => {
 });
 
 $("connect").addEventListener("click", async () => {
-  const result = await chrome.runtime.sendMessage({ type: "connect" });
+  const state = await sendMessage({ type: "state" });
+  const type =
+    state.errorCode === "unprotected" && state.connectedId
+      ? "reclaimProxy"
+      : "connect";
+  const result = await sendMessage({ type });
   if (!result.ok) $("status").textContent = `Error: ${result.error}`;
   await load();
 });
 
 $("disconnect").addEventListener("click", async () => {
-  await chrome.runtime.sendMessage({ type: "disconnect" });
+  await sendMessage({ type: "disconnect" });
   await load();
 });
 
@@ -160,7 +205,7 @@ $("file").addEventListener("change", async (event) => {
     generation: data.generation ?? 1,
     ca: data.ca ?? "",
   };
-  const result = await chrome.runtime.sendMessage({
+  const result = await sendMessage({
     type: "importProfile",
     profile,
   });
@@ -173,7 +218,7 @@ $("file").addEventListener("change", async (event) => {
 });
 
 $("copy").addEventListener("click", async () => {
-  const state = await chrome.runtime.sendMessage({ type: "state" });
+  const state = await sendMessage({ type: "state" });
   const profile =
     findProfile(state.profiles, state.connectedId) ||
     findProfile(state.profiles, state.selectedId);

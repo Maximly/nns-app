@@ -102,7 +102,13 @@ Highlights are grouped by major release series. Individual patch and minor relea
   completes, the auth handler reads the persisted pending profile on cold
   start, every ownership transition is processed immediately, and preload
   imports the profile and completion flag in a single atomic storage
-  write. `/healthz` became an
+  write. Proxy conflicts with other VPN extensions are now named
+  explicitly on connect ("another proxy/VPN extension, for example
+  DotVPN, controls Chrome's proxy — disable it and press Connect"), the
+  popup watches every background call and reports a dead or hung service
+  worker instead of silently dead buttons, and restart verification is
+  bounded so a stalled health fetch can never hold the worker hostage.
+  `/healthz` became an
   end-to-end probe: the direct form
   requires the bearer token, and it answers 200 only after a marked
   egress TCP connect, TLS handshake, and HTTP exchange against the

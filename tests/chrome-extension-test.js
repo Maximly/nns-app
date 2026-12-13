@@ -563,6 +563,10 @@ async function main() {
     await answer(mine);
     r = await answer(mine);
     assert(r.cancel === true, "retry cap not enforced");
+    // The rejection must surface: badge state degraded with auth guidance.
+    await new Promise((r2) => setTimeout(r2, 40));
+    assert(m.state.degraded === true, "rejected credential not surfaced");
+    assert(m.state.errorCode === "auth", "rejection not classified as auth: " + m.state.errorCode);
     // A completed request clears its retry state: the next challenge starts over.
     m.listeners.completed[0]({ requestId: "req-1" });
     r = await answer(mine);
@@ -1058,6 +1062,26 @@ async function main() {
     assert(resp.ok, "removal failed: " + JSON.stringify(resp));
     assert(m.state.connectedId === null, "intent not cleared on removal");
     assert(m.state.profiles.length === 0, "profile not removed");
+  });
+
+  // 31. Explicit reclaim: after ownership loss, a user-initiated set()
+  // takes the proxy back from the competing extension.
+  await scenario("reclaim takes the proxy back", async (m, ctx) => {
+    ctx.fetch = async (url) => {
+      if (url.endsWith("/healthz")) return { ok: true, status: 200, text: async () => "nns-web-ok" };
+      throw new TypeError("Failed to fetch");
+    };
+    await m.chrome.storage.local.set({ profiles: [PROFILE], selectedId: PROFILE.id });
+    await send(m.listeners, "connect");
+    m.proxy.levelOfControl = "controlled_by_other_extensions";
+    m.listeners.settingsChanged[0]();
+    await new Promise((r) => setTimeout(r, 40));
+    assert(m.state.errorCode === "unprotected", "not unprotected");
+    const resp = await send(m.listeners, "reclaimProxy");
+    assert(resp.ok, "reclaim failed: " + JSON.stringify(resp));
+    assert(m.state.connected === true, "reclaim did not reconnect");
+    assert(m.state.errorCode === "", "reclaim left an error: " + m.state.errorCode);
+    assert(m.proxy.levelOfControl === "controlled_by_this_extension", "proxy not reclaimed");
   });
 
   console.log("Chrome extension state-machine regression tests passed.");

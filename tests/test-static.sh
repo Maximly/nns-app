@@ -338,6 +338,14 @@ grep -Fq 'Atomic bootstrap' "$ROOT/chrome/background.js" || {
     echo 'preload import must persist profile and completion flag atomically' >&2
     exit 1
 }
+grep -Fq 'reclaimProxy' "$ROOT/chrome/background.js" || {
+    echo 'explicit proxy reclaim after ownership loss missing' >&2
+    exit 1
+}
+grep -Fq 'Reclaim proxy' "$ROOT/chrome/popup.js" || {
+    echo 'popup must offer an explicit reclaim action' >&2
+    exit 1
+}
 grep -Fq 'sole arbiter of the blocked state' "$ROOT/chrome/background.js" || {
     echo 'individual proxy errors must not flip the badge; health check arbitrates' >&2
     exit 1

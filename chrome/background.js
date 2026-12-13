@@ -43,9 +43,10 @@ const GUIDANCE = {
   tunnel: "The bridge accepted the connection but its egress through the " +
     "gateway's exit is failing (upstream tunnel down or data plane broken " +
     "on the gateway). Check the gateway's upstream app and data plane.",
-  proxy: "Chrome is not using the requested proxy configuration (usually " +
-    "another proxy extension holds control; disable it in " +
-    "chrome://extensions).",
+  proxy: "Chrome is not using the requested proxy configuration. " +
+    "Another proxy/VPN extension (for example DotVPN) is controlling " +
+    "Chrome's proxy settings — Chrome allows only one winner. Disable the " +
+    "conflicting extension in chrome://extensions and press Connect again.",
   unprotected: "UNPROTECTED \u2014 Chrome's proxy is no longer under " +
     "nns-app control; traffic may bypass the tunnel and go direct. " +
     "Re-enable the extension's control (check chrome://extensions for " +
@@ -275,7 +276,21 @@ chrome.webRequest.onAuthRequired.addListener(
         return;
       }
       if (nextAuthRetryCount(details) > AUTH_RETRY_LIMIT) {
-        callback({ cancel: true }); // stop looping on a rejected credential
+        // A rejected credential: cancel the request instead of looping,
+        // and SURFACE the failure — a silent cancel leaves the user with
+        // dead pages and no explanation.
+        callback({ cancel: true });
+        runExclusive(async (gen) => {
+          const current = await getState();
+          if (!current.connected) return;
+          if (gen !== generation) return;
+          await chrome.storage.local.set({
+            degraded: true,
+            errorCode: "auth",
+            lastError: GUIDANCE.auth,
+          });
+          await refreshBadge();
+        }).catch(() => {});
         return;
       }
       callback({
@@ -419,6 +434,15 @@ async function connectTask(gen) {
     const appliedNow = await proxyMatches(profile);
     const oldStillApplied = Boolean(previous && (await proxyMatches(previous)));
     const actuallyConnected = appliedNow || oldStillApplied;
+    // When another extension holds the proxy, name the conflict explicitly
+    // instead of a generic failure.
+    let errorText = `${GUIDANCE.proxy} (${String((error && error.message) || error)})`;
+    try {
+      const level = (await chrome.proxy.settings.get({})).levelOfControl;
+      if (level === "controlled_by_other_extensions") errorText = GUIDANCE.proxy;
+    } catch (ignore) {
+      // Best-effort diagnosis.
+    }
     await chrome.storage.local.set({
       connecting: false,
       connected: actuallyConnected,
@@ -430,9 +454,7 @@ async function connectTask(gen) {
       degraded: actuallyConnected,
       webrtcOk: false,
       errorCode: appliedNow ? "tunnel" : "proxy",
-      lastError: appliedNow
-        ? GUIDANCE.tunnel
-        : `${GUIDANCE.proxy} (${String((error && error.message) || error)})`,
+      lastError: appliedNow ? GUIDANCE.tunnel : errorText,
     });
     await refreshBadge();
     throw error;
@@ -613,6 +635,41 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+// Reclaim the proxy after ownership loss: Chrome lets extensions override
+// each other's proxy settings (last-writer-wins), so an explicit
+// user-initiated set() takes control back from a competing VPN extension
+// the same way it took it from us. One-shot on purpose: automatic
+// re-assertion from both sides would ping-pong the setting forever.
+async function reclaimTask(gen) {
+  const state = await getState();
+  const profile = findProfile(state, state.connectedId);
+  if (!profile) throw new Error("No profile to reclaim.");
+  try {
+    await setProxy(profile);
+  } catch (error) {
+    throw new Error(
+      `Chrome refused the proxy write: ${String((error && error.message) || error)}. ${GUIDANCE.proxy}`
+    );
+  }
+  if (!(await proxyMatches(profile))) {
+    throw new Error(GUIDANCE.proxy);
+  }
+  const webrtcOk = await verifyWebRTC();
+  await chrome.storage.local.set({
+    connected: true,
+    connecting: false,
+    degraded: false,
+    webrtcOk,
+    errorCode: "",
+    lastError: "",
+  });
+  await chrome.alarms.create(RECOVER_ALARM, {
+    periodInMinutes: RECOVER_PERIOD_MINUTES,
+  });
+  await refreshBadge();
+  kickRecover();
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     switch (message && message.type) {
@@ -622,6 +679,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         break;
       case "disconnect":
         await runExclusive(disconnectTask);
+        sendResponse({ ok: true });
+        break;
+      case "reclaimProxy":
+        await runExclusive(reclaimTask);
         sendResponse({ ok: true });
         break;
       case "state":
@@ -818,7 +879,13 @@ async function reconcileAfterRestart(gen) {
   pendingAuthProfile = null;
   chrome.storage.local.remove("pendingAuth").catch(() => {});
   await refreshBadge();
-  await recoverTask(gen);
+  // The inline verification must never hold the init task hostage: if the
+  // health fetch stalls beyond its own timeout, give up and let the alarm
+  // (and any message traffic) proceed.
+  await Promise.race([
+    recoverTask(gen),
+    new Promise((resolve) => setTimeout(resolve, HEALTH_TIMEOUT_MS + 2000)),
+  ]);
   await chrome.storage.local.set({ connecting: false });
   await refreshBadge();
 }
