@@ -212,6 +212,10 @@ grep -Fq 'Actual bytes flowed' "$INSTALLER" || {
     echo 'health ground truth must require real traffic, not bare TCP connects' >&2
     exit 1
 }
+grep -Fq 'PROBE_BUDGET' "$INSTALLER" || {
+    echo 'health probe must be budgeted within the fetch timeout' >&2
+    exit 1
+}
 grep -Fq 'healthz' "$ROOT/chrome/background.js" || {
     echo 'extension lacks the bridge health check' >&2
     exit 1

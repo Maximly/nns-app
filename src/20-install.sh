@@ -544,6 +544,36 @@ refresh_managed_unit_metadata() {
     systemctl daemon-reload
 }
 
+# Re-assert enablement and liveness for every active web client's bridge
+# unit: an install/upgrade is the natural moment to heal a lost enable or
+# a dead unit, instead of leaving it to manual systemctl calls.
+ensure_web_units_running() {
+    local cdir client gateway unit
+    for cdir in "$GATEWAY_BASE_DIR"/*/clients/*; do
+        [[ -f "$cdir/client.cfg" ]] || continue
+        client=${cdir##*/}
+        gateway=$(basename "$(dirname "$(dirname "$cdir")")")
+        if ! grep -Fq 'ACCESS="web"' "$cdir/client.cfg" 2>/dev/null; then
+            continue
+        fi
+        if grep -Fq 'STATUS="revoked"' "$cdir/client.cfg" 2>/dev/null; then
+            continue
+        fi
+        unit="nns-web@${gateway}.${client}.service"
+        systemctl enable "$unit" >/dev/null 2>&1 ||
+            warn "Could not enable $unit."
+        systemctl start "$unit" >/dev/null 2>&1 || true
+        # Enable AND restart the checker timer: an upgraded timer unit file
+        # never activates on its own (enable of an already-enabled timer is
+        # a no-op and daemon-reload does not re-schedule), which left the
+        # checker silently dead after upgrades. restart re-reads the file
+        # and schedules the first run.
+        systemctl enable "nns-web-check@${gateway}.timer" >/dev/null 2>&1 ||
+            warn "Could not enable the web checker for gateway '$gateway'."
+        systemctl restart "nns-web-check@${gateway}.timer" >/dev/null 2>&1 || true
+    done
+}
+
 install_engine() {
     require_root
     local refresh_remotes=${1:-on}
@@ -558,6 +588,9 @@ install_engine() {
         "$BASE_DIR" "$RUN_DIR" "$CACHE_DIR" "$STATE_DIR" \
         "$GATEWAY_BASE_DIR" "$GATEWAY_RUN_BASE" "$REMOTE_BASE_DIR" "$LOCK_DIR"
     refresh_managed_unit_metadata
+    # Re-assert every active web client's bridge: installs/upgrades must
+    # heal a lost enablement or a dead unit, never leave it to the user.
+    ensure_web_units_running
     release_lock global
 
     log "Installed nns-app $VERSION."

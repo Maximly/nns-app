@@ -355,7 +355,14 @@ gateway_web_units_restart() {
         [[ -f "$cdir/client.cfg" ]] || continue
         client=$(basename "$cdir")
         unit="nns-web@${gateway}.${client}.service"
-        systemctl is-enabled "$unit" >/dev/null 2>&1 || continue
+        # A disabled unit for an ACTIVE web client is a broken state the
+        # enable-at-add should have prevented: repair it instead of
+        # skipping, or the bridge stays dead across every restart.
+        if ! systemctl is-enabled "$unit" >/dev/null 2>&1; then
+            warn "Web bridge unit $unit is not enabled; re-enabling it."
+            systemctl enable "$unit" >/dev/null 2>&1 ||
+                warn "Could not re-enable $unit."
+        fi
         state=$(systemctl is-active "$unit" 2>/dev/null || true)
         if [[ "$state" == failed ]]; then
             systemctl reset-failed "$unit" >/dev/null 2>&1 || true
@@ -610,22 +617,39 @@ gateway_web_data_plane_verify() {
 # systemd timer entry point: reconcile an enabled gateway's web data plane.
 web_check_exec() {
     require_root
-    local gateway=$1 cdir client port
+    local gateway=$1 cdir client port listening
     validate_gateway_name "$gateway"
     [[ -f "$(gateway_cfg_file "$gateway")" ]] || return 0
     load_gateway_cfg "$gateway"
+    shopt -s nullglob
+    for cdir in "$(gateway_clients_dir "$gateway")"/*; do
+        [[ -f "$cdir/client.cfg" ]] || continue
+        client=$(basename "$cdir")
+        gateway_client_load "$gateway" "$client" 2>/dev/null || continue
+        [[ "${ACCESS:-openvpn}" == web && "${STATUS:-}" == active ]] || continue
+        port=${WEB_PORT:-}
+        [[ "$port" =~ ^[0-9]+$ ]] || continue
+        gateway_web_firewall_up "$gateway" "$port"
+        # Watchdog for the bridge PROCESS itself: the data-plane verify
+        # below cannot see a dead or stopped bridge unit, so check the
+        # listening port directly and restart the unit when it is gone.
+        listening=$(python3 -c 'import socket,sys
+s = socket.socket()
+s.settimeout(1)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    print("yes")
+except OSError:
+    print("no")
+s.close()' "$port")
+        if [[ "$listening" == no ]]; then
+            warn "Web bridge for '$gateway/$client' is not listening on port $port; restarting its unit."
+            systemctl restart "nns-web@${gateway}.${client}.service" ||
+                warn "Could not restart the web bridge unit for '$gateway/$client'."
+        fi
+    done
+    shopt -u nullglob
     if [[ "${VIA_APP:-host}" == host ]]; then
-        # Host-exit bridges need only their firewall rule; re-assert it.
-        shopt -s nullglob
-        for cdir in "$(gateway_clients_dir "$gateway")"/*; do
-            [[ -f "$cdir/client.cfg" ]] || continue
-            client=$(basename "$cdir")
-            gateway_client_load "$gateway" "$client" 2>/dev/null || continue
-            [[ "${ACCESS:-openvpn}" == web && "${STATUS:-}" == active ]] || continue
-            port=${WEB_PORT:-}
-            [[ "$port" =~ ^[0-9]+$ ]] && gateway_web_firewall_up "$gateway" "$port"
-        done
-        shopt -u nullglob
         return 0
     fi
     # Verify; re-apply the web rules only when a repair actually happened
@@ -656,7 +680,11 @@ web_up_exec() {
     fi
     # Keep the data-plane checker armed, including for clients created before
     # the checker existed: unit reinstall alone never enables its timer.
-    systemctl enable --now "nns-web-check@${WEB_INSTANCE_GATEWAY}.timer" \
+    # Arm the checker timer for every bridge start; restart (not just
+    # enable --now) so an upgraded timer unit file actually re-schedules.
+    systemctl enable "nns-web-check@${WEB_INSTANCE_GATEWAY}.timer" \
+        >/dev/null 2>&1 || true
+    systemctl restart "nns-web-check@${WEB_INSTANCE_GATEWAY}.timer" \
         >/dev/null 2>&1 || true
     log "Web client '$WEB_INSTANCE_CLIENT' data plane is ready on port $port/tcp."
 }
@@ -754,6 +782,7 @@ fallbacks = (
 
 SESSION_TTL = 12 * 3600
 PROBE_ATTEMPT_TIMEOUT = 4
+PROBE_BUDGET = 12.0
 SESSIONS = {}
 SESSIONS_LOCK = threading.Lock()
 LAST_STATE_WRITE = 0.0
@@ -961,12 +990,18 @@ def connect_target(target, timeout=15):
     return upstream
 
 
-def probe_once(canary_target):
+def probe_once(canary_target, deadline):
     """One marked egress attempt: TCP connect + TLS handshake + HTTP
-    exchange. Any single success proves the full path end to end."""
+    exchange. Every blocking phase is bounded by the remaining probe
+    budget, so the health answer always arrives on time. Any single
+    success proves the full path end to end."""
     upstream = None
     try:
-        upstream = connect_target(canary_target.encode("utf-8"), timeout=PROBE_ATTEMPT_TIMEOUT)
+        remaining = max(1.0, deadline - time.time())
+        upstream = connect_target(
+            canary_target.encode("utf-8"),
+            timeout=min(PROBE_ATTEMPT_TIMEOUT, remaining),
+        )
         host = canary_target.split(":", 1)[0]
         context = ssl.create_default_context()
         if canary_insecure:
@@ -977,7 +1012,7 @@ def probe_once(canary_target):
             context.verify_mode = ssl.CERT_NONE
         with context.wrap_socket(upstream, server_hostname=host) as tls_sock:
             upstream = None  # owned by the TLS wrapper now
-            tls_sock.settimeout(PROBE_ATTEMPT_TIMEOUT)
+            tls_sock.settimeout(max(1.0, deadline - time.time()))
             tls_sock.sendall(
                 b"GET / HTTP/1.0\r\nHost: " + host.encode("utf-8") + b"\r\n\r\n"
             )
@@ -998,14 +1033,21 @@ def probe_once(canary_target):
 def health_probe():
     """End-to-end probe against the configured canary, then a built-in
     fallback list: VPN exits block individual destinations, so any single
-    success proves the path; only total failure reports egress broken."""
+    success proves the path; only total failure reports egress broken.
+    The whole probe is budgeted so the /healthz answer always arrives
+    inside the extension's fetch timeout — a stalled canary must produce
+    a verdict (egress-failed), never a hung request that the extension
+    misclassifies as bridge unreachability."""
+    deadline = time.time() + PROBE_BUDGET
     seen = set()
     for candidate in [canary] + fallbacks:
+        if time.time() > deadline:
+            break
         candidate = candidate.strip()
         if not candidate or candidate in seen:
             continue
         seen.add(candidate)
-        if probe_once(candidate):
+        if probe_once(candidate, deadline):
             return b"nns-web-ok", True
     log("health egress probe failed for all canaries: %s" % (", ".join(sorted(seen))))
     return b"nns-web-egress-failed", False
