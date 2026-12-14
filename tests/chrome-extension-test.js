@@ -598,7 +598,7 @@ async function main() {
     healthy = false;
     // The periodic arbiter runs against the now-failing bridge and blocks.
     m.listeners.alarm[0]({ name: "nns-web-recover" });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 800));
     assert(m.state.degraded === true, "failing health check did not block");
 
     // Lost proxy ownership: never claim blocked — report unprotected.
@@ -637,7 +637,7 @@ async function main() {
       AbortController,
       console,
     }), { filename: "background.js" });
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 700));
     assert(m.state.connecting === false, "stale connecting flag not reconciled");
     const handler = m.listeners.authRequired[m.listeners.authRequired.length - 1];
     const r = await new Promise((res) =>
@@ -1005,7 +1005,7 @@ async function main() {
     await send(m.listeners, "connect");
     mode = "tcp";
     m.listeners.alarm[0]({ name: "nns-web-recover" });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 800));
     assert(m.state.degraded === true, "unreachable verdict not blocked");
     // Chrome answers a challenge: must NOT clear the verdict.
     const handler = m.listeners.authRequired[0];
@@ -1018,7 +1018,7 @@ async function main() {
     // Tunnel failures stay authoritative too.
     mode = "tunnel";
     m.listeners.alarm[0]({ name: "nns-web-recover" });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 800));
     assert(m.state.degraded === true, "tunnel failure cleared");
     assert(m.state.errorCode === "tunnel", "wrong classification: " + m.state.errorCode);
   });

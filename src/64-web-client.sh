@@ -782,7 +782,7 @@ fallbacks = (
 
 SESSION_TTL = 12 * 3600
 PROBE_ATTEMPT_TIMEOUT = 4
-PROBE_BUDGET = 12.0
+PROBE_BUDGET = 10.0
 SESSIONS = {}
 SESSIONS_LOCK = threading.Lock()
 LAST_STATE_WRITE = 0.0
@@ -1054,13 +1054,16 @@ def health_probe():
 
 
 def send_health_response(tls_conn):
-    _, probe_ok = health_probe()
-    # The synthetic probe can false-negative on exits that block the
-    # canaries; successful tunnel traffic within the window is ground truth
-    # and reports healthy regardless.
-    ok = probe_ok or recent_success()
-    log("healthz: probe_ok=%s recent_success=%s -> %s" % (
-        probe_ok, recent_success(), "ok" if ok else "egress-failed"))
+    # Fast path: confirmed tunnel traffic within the window is the health
+    # proof itself — answer instantly and skip the probe. The (slow)
+    # canary probe runs only when nothing has flowed recently.
+    if not recent_success():
+        _, probe_ok = health_probe()
+        ok = probe_ok or recent_success()
+    else:
+        ok = True
+    log("healthz: recent=%s -> %s" % (
+        recent_success(), "ok" if ok else "egress-failed"))
     body = b"nns-web-ok" if ok else b"nns-web-egress-failed"
     status = b"HTTP/1.1 200 OK" if ok else b"HTTP/1.1 502 Bad Gateway"
     tls_conn.sendall(

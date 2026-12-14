@@ -25,7 +25,7 @@
 "use strict";
 
 const WEBRTC_POLICY = "disable_non_proxied_udp";
-const HEALTH_TIMEOUT_MS = 15000;
+const HEALTH_TIMEOUT_MS = 20000;
 const RECOVER_ALARM = "nns-web-recover";
 const RECOVER_PERIOD_MINUTES = 5;
 
@@ -147,31 +147,41 @@ async function fetchJson(url, options = {}) {
 
 // End-to-end verification through the tunnel: the bridge's /healthz only
 // answers 200 after its own marked egress probe (TCP + TLS + HTTP against
-// canaries) succeeds or recent tunnel traffic proves the path.
+// canaries) succeeds or recent tunnel traffic proves the path. One retry
+// absorbs transient fetch aborts; the bridge answers instantly while
+// browsing is active, and its idle probe is budgeted well inside the
+// fetch timeout.
 async function healthCheck(profile) {
-  try {
-    const response = await fetchJson(
-      `http://${profile.host}:${profile.port}/healthz`,
-      { cache: "no-store" }
-    );
-    if (response.status === 407 || response.status === 401 ||
-        response.status === 403) {
-      return { ok: false, code: "auth", text: GUIDANCE.auth };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetchJson(
+        `http://${profile.host}:${profile.port}/healthz`,
+        { cache: "no-store" }
+      );
+      if (response.status === 407 || response.status === 401 ||
+          response.status === 403) {
+        return { ok: false, code: "auth", text: GUIDANCE.auth };
+      }
+      if (response.status === 502) {
+        return { ok: false, code: "tunnel", text: GUIDANCE.tunnel };
+      }
+      const body = await response.text();
+      if (response.ok && body.trim() === "nns-web-ok") {
+        return { ok: true, code: "", text: "" };
+      }
+      if (body.trim() === "nns-web-egress-failed") {
+        return { ok: false, code: "tunnel", text: GUIDANCE.tunnel };
+      }
+      return { ok: false, code: "tcp", text: GUIDANCE.tcp };
+    } catch (error) {
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        continue;
+      }
+      return { ok: false, code: "tcp", text: GUIDANCE.tcp };
     }
-    if (response.status === 502) {
-      return { ok: false, code: "tunnel", text: GUIDANCE.tunnel };
-    }
-    const body = await response.text();
-    if (response.ok && body.trim() === "nns-web-ok") {
-      return { ok: true, code: "", text: "" };
-    }
-    if (body.trim() === "nns-web-egress-failed") {
-      return { ok: false, code: "tunnel", text: GUIDANCE.tunnel };
-    }
-    return { ok: false, code: "tcp", text: GUIDANCE.tcp };
-  } catch (error) {
-    return { ok: false, code: "tcp", text: GUIDANCE.tcp };
   }
+  return { ok: false, code: "tcp", text: GUIDANCE.tcp };
 }
 
 async function refreshBadge() {
