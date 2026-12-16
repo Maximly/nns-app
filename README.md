@@ -5,21 +5,22 @@
 On Linux, `nns-app` creates isolated network namespaces and connects them through
 OpenVPN, WireGuard, AmneziaWG, AnyConnect, other NNS applications, or managed VPN gateways.
 Applications retain their user privileges and receive namespace-local routes, DNS
-and a kill switch. On macOS, the **IPv4 WireGuard and OpenVPN client subset**
-is available: a managed kernel `utun`, interface-scoped route and an opt-in C
-socket interposer. The macOS backend is **not a network namespace or a security
-sandbox**.
+and a kill switch. On macOS, the **IPv4 WireGuard, OpenVPN and AnyConnect client
+subset** is available: a managed kernel `utun`, interface-scoped route and an
+opt-in C socket interposer. The macOS backend is **not a network namespace or a
+security sandbox**.
+
+Unless noted, the workflows below document the Linux implementation; the
+feature-by-feature [Linux vs macOS comparison](#linux-vs-macos-feature-compatibility)
+is at the end of this file.
 
 **Current release:** 2.4.172 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
 
 ## Contents
 
-- [Linux vs macOS feature compatibility](#linux-vs-macos-feature-compatibility)
-- [macOS install and quick start](#macos-install-and-quick-start)
-
+- [Quick start](#quick-start)
 - [Capabilities](#capabilities)
 - [Install and upgrade](#install-and-upgrade)
-- [Quick start](#quick-start)
 - [Client workflows](#client-workflows)
   - [AnyConnect / OpenConnect client](#anyconnect--openconnect-client)
   - [WireGuard and private DNS](#wireguard-and-private-dns)
@@ -37,187 +38,53 @@ sandbox**.
 - [Backup and restore](#backup-and-restore)
 - [Security and limitations](#security-and-limitations)
 - [Build and contribute](#build-and-contribute)
+- [Linux vs macOS feature compatibility](#linux-vs-macos-feature-compatibility)
+  - [macOS install and quick start](#macos-install-and-quick-start)
 
-## Linux vs macOS feature compatibility
+## Quick start
 
-**Linux behavior is unchanged in 2.1** apart from the version number and an
-explicit guard preventing the Linux installer from executing on macOS; 2.2
-adds the AnyConnect/OpenConnect backend and nothing else on Linux.
-The macOS backend is a separate implementation, not a fork of Linux modules.
-
-| Feature / command | Linux (systemd) | macOS (experimental) |
-| --- | --- | --- |
-| `install <app>`, `add <app> profile` | Supported | Supported for **WireGuard `.conf`**, **OpenVPN `.ovpn`** and **AnyConnect `.oc`** |
-| `start`, `stop`, `status`, `list`, `remove` | Supported (CLI self-elevates via a sudo prompt) | Supported; `start/stop/restart/recover` self-elevate via a sudo prompt |
-| `run <app> command` | General Linux network namespace | **Compatible unsandboxed IPv4 executables only**: DYLD interposition for TCP, plus native bind options for `ping`, `nc`, `ssh`/`scp`/`sftp`, `curl`, `dig` and `traceroute`. In-scope hostnames for `ping`/`nc`/`ssh`/`scp`/`sftp` are resolved via the per-app VPN resolver and substituted numerically, since SIP binaries ignore DYLD injection |
-| Host network impact | Host default route unchanged; namespace/veth/firewall infrastructure | Default route and DNS unchanged; **creates system-visible `utun` + interface-scoped route** |
-| VPN clients: WireGuard | Supported | Supported (`wireguard-go`, `wg`, `wg-quick strip`) |
-| VPN clients: OpenVPN | Supported | Experimental client (`openvpn --route-noexec`; inline certs only) |
-| VPN clients: AmneziaWG | Supported | Supported via `nns-app --install amnezia` (builds `awg` + `amneziawg-go` from pinned sources on the Mac) |
-| VPN clients: AnyConnect / OpenConnect | Supported (`openconnect`, generic backend: `anyconnect`, `nc`, `pulse`, `gp`, `fortinet`, `f5`, `array`) | Supported (`openconnect` + managed `utun`; cookie or inline credentials) |
-| Interactive gateway login (`oc-login`) | `nns-app oc-login <app>` stores a session cookie for unattended restarts | Supported |
-| Separate namespace / routing domain | True Linux `ip netns` | **No**: shared macOS kernel network stack |
-| Per-app routing | Namespace routes | `IP_BOUND_IF` + source IP + interface-scoped route for intercepted TCP; native source/interface binding for supported SIP tools |
-| DNS isolation | Namespace-specific resolver and NSS policy | Limited IPv4 A queries in injected `getaddrinfo()`, via optional VPN DNS; no host DNS changes |
-| DNS search domains, CNAME chains, IPv6/AAAA, DNS-over-TCP | Linux resolver behavior | Not fully implemented; DNS responses containing an A record supported |
-| UDP / ICMP / IPv6 app traffic | IPv4 UDP/ICMP via namespace; IPv6 policy depends on settings | No general routing or isolation. `ping`, `traceroute`, `nc` and `dig` work only through their native bind options; IPv6 is unsupported. |
-| `git-via <app|->` (SSH) | Supported | Supported for compatible **Homebrew OpenSSH**; Apple-protected SSH unsupported |
-| Git via HTTPS | `nns-app run <app> git ...` | Experimental with compatible Homebrew Git/curl and configured private DNS |
-| `myip` | Supported | Supported for host or app egress; app probe requires Internet via the tunnel |
-| `myloc` | Supported | Supported for host or app egress via `ip-api.com` (HTTPS fallback `ipwho.is`); app probe requires Internet via the tunnel |
-| VPN chaining, inherited networks, `set-via` | Supported | Not implemented |
-| Managed OpenVPN/AWG servers and gateways | Supported | Not implemented |
-| Browser (web) gateway clients | Supported (per-client HTTPS bridge) | Not implemented |
-| Remote exit, `.nnslink`, clients, export/revoke | Supported | Not implemented |
-| Backup/restore, repair, watchdog, timers | Supported | Not implemented; macOS has limited `recover` cleanup command |
-| Kill switch / network leak prevention | Namespace-based policy enforcement | **Not guaranteed**: SIP tools without a bind option and child processes can bypass the launcher |
-| Firewall modifications | Per-namespace/system integration | **None (no PF)** |
-| System DNS modifications | None; namespace-specific DNS | None; resolver hook only within compatible injected processes. SIP tools use the system resolver. |
-
-### macOS install and quick start
-
-The macOS installer is created on macOS, once per target architecture:
-`./build.sh` compiles `nns-run` and `libnnsbind.dylib`, then embeds the binaries
-and Darwin CLI in a **single executable `install_macos`** next to `build.sh`.
-Installing it requires no sources, compiler or build step. Homebrew is the
-prerequisite for runtime dependencies (`wireguard-go`, `wireguard-tools`,
-`openvpn`, Homebrew curl and OpenSSH), which `install_macos` installs when
-missing. `openconnect` is an on-demand add-on: `nns-app add` suggests
-`brew install openconnect` when an `.oc` profile needs it.
-
-macOS has no background watchdog (no launchd by design); when a VPN engine
-exits, `status`/`list` report the app as `STALE` and `nns-app run` /
-`git-via` **auto-restart it** before executing — falling back to an
-interactive sudo prompt when run/git have no cached credentials, with all
-status output on stderr so the git SSH channel is never corrupted. Privileged
-commands (`start`, `stop`, `restart`, `recover`, `--install amnezia`)
-self-elevate through a sudo prompt. WireGuard/AmneziaWG apps route by the
-profile `AllowedIPs`: destinations outside those networks (local VMs, LAN
-peers) connect directly while in-scope traffic rides the tunnel, and the
-profile `MTU` is honored on the utun instead of a fixed 1420. The Linux-built release ZIP contains `install_linux`;
-run `./build.sh` on your Mac to produce its platform-specific `install_macos`
-(do not copy a Linux or other-architecture binary in its place).
-
-WireGuard profiles need an IPv4 `[Interface] Address` and peer `AllowedIPs` that
-cover the private destination. OpenVPN profiles must be self-contained `.ovpn`
-files with inline certificates/keys (no `up`/`down` scripts); `start` runs
-`openvpn --route-noexec` so pulled routes do not replace the host default.
-Do not reuse the same tunnel IP for two managed instances.
+Install the engine first if you have not already (`sudo ./install_linux`; see
+[Install and upgrade](#install-and-upgrade)), then create an application
+environment, import a profile, and run a program through that environment:
 
 ```bash
-# On macOS, only when the prebuilt install_macos is not already provided:
-./build.sh
-sudo ./install_macos
-nns-app --version
-
 nns-app install work-vpn
-nns-app add work-vpn ~/work-wg.conf    # or ~/work.ovpn, or ~/corp.oc
-# If profile DNS is absent, specify the reachable VPN resolver:
-nns-app dns work-vpn 10.3.1.1
+nns-app add work-vpn ~/work.conf   # .conf: WireGuard or AmneziaWG; .ovpn: OpenVPN; .oc: AnyConnect
 nns-app start work-vpn
 nns-app status work-vpn
-nns-app run work-vpn /opt/homebrew/opt/curl/bin/curl -4 -vk https://gitlab.example.internal/
-# SIP-protected tools receive their native bind option automatically.
-# Prefer numeric addresses: hostname lookup in these tools still uses the host resolver.
-nns-app run work-vpn ping -c 3 10.3.1.10
-nns-app run work-vpn nc -vz 10.3.1.10 22
-nns-app run work-vpn ssh user@10.3.1.10
-nns-app stop work-vpn
+nns-app run work-vpn curl -4 https://api.ipify.org
 ```
 
-`install` creates a user-owned configuration directory under
-`~/Library/Application Support/nns-app/apps/`; `add` copies the profile with
-permissions `0600`. `start` brings up WireGuard (`wireguard-go`), OpenVPN or
-AnyConnect (`openconnect`), records the tunnel IPv4/`utun`, and adds **only**
-a route scoped to that interface. It does **not** execute profile shell
-hooks, change the unscoped default route, enable PF, create Unix groups, or
-modify host DNS. AnyConnect uses a generated nns-app hook in place of
-`vpnc-script`, so pushed routes stay interface-scoped and pushed DNS becomes
-the per-app resolver hint. Runtime metadata is under
-`/var/run/nns-app-macos/<uid>/`. `stop` removes the scoped route **before**
-closing the tunnel. If interrupted, `nns-app recover <app>` retries
-cleanup.
+On a fresh host the non-OpenVPN backend tools are add-ons: `nns-app add`
+tells you to run `nns-app --install wireguard` or
+`nns-app --install openconnect` when the matching binaries are missing.
 
-`myip` and `myloc` are available without an app name for the host’s current
-egress, or with an app name to probe the selected tunnel. An app probe runs
-Homebrew `curl` through the same interposer and therefore only works when the
-profile’s `AllowedIPs` and VPN gateway permit Internet egress; a split-tunnel
-profile can resolve names and reach VPN hosts but has no public exit to report.
-`myloc` queries the free `ip-api.com` HTTP endpoint, falls back to the
-`ipwho.is` HTTPS endpoint when the primary is unreachable or rate-limited,
-and needs `python3` for normalization and formatting. `NNS_MYLOC_URL` and
-`NNS_MYLOC_FALLBACK_URLS` (space-separated, empty disables fallback) override
-the probe endpoints. The provider that last answered for a given egress
-(host or app) is remembered and tried first on later runs. App-scoped `myip`/`myloc` resolve only these fixed public probe
-names on the host and pass the numeric address to `curl --resolve`; this
-keeps a broken or unrouted private VPN resolver from blocking a public-exit
-diagnostic. Normal `nns-app run` hostname resolution is unchanged.
-
-`nns-app run` must be invoked **without sudo**. The C helper sets `IP_BOUND_IF`
-and binds the selected VPN IPv4 source on supported `connect()` sockets.
-The DNS hook intercepts `getaddrinfo()` and sends IPv4 A queries to the
-per-app VPN resolver, when configured. If no private DNS server is configured,
-non-numeric non-localhost hostname lookup fails rather than falling back to
-host DNS within compatible processes. It does not implement system-wide DNS,
-DNS search suffixes, DNS TCP fallback, or a universal DNS leak blocker.
-
-Apple SIP-protected platform binaries ignore `DYLD_INSERT_LIBRARIES`, so the
-launcher also understands the native bind switches of common network tools:
-`ping` and `nc` get `-b <utun>`, `ssh` gets `-b <vpn-ip>`, `scp`/`sftp` get
-`-o BindAddress=<vpn-ip>`, `curl` gets `--interface <utun>`, `wget` gets
-`--bind-address=<vpn-ip>`, `rsync` gets `--address=<vpn-ip>`, `dig` gets
-`-b <vpn-ip>`, `traceroute` gets `-s <vpn-ip>`, and `openssl s_client` gets
-`-bind <vpn-ip>:0`. These options make the tool's own socket use the
-interface-scoped route, which is why `nns-app run work-vpn /sbin/ping 10.3.1.10`
-works without injection. A bind or source option supplied by the user is
-preserved, and loopback/link-local/multicast destinations are left on the host
-stack. `ping6` and `traceroute6` are rejected because the backend is IPv4-only.
-Apple platform binaries without a known bind option (`host`, `nslookup`,
-`telnet`, most GUI apps) print a warning and still use ordinary host
-connectivity; set `NNS_BIND_QUIET=1` to hide that warning. Shell scripts that
-spawn commands, Network.framework clients, and child helpers are also unbound.
-
-For Git over SSH, use a compatible Homebrew OpenSSH binary rather than
-Apple's protected `/usr/bin/ssh`:
+Run your normal program in place of `curl`. The command retains the configured
+application user's privileges and file access; only its network context changes.
+When the profile contains **only private IPv4 `AllowedIPs`**, a public IP probe
+will not work by design. Use the private destination instead:
 
 ```bash
-cd ~/src/private-repo
-git-via work-vpn
-git pull
-git-via -           # restore prior repository-local SSH command
+nns-app run work-vpn ip route get 10.77.0.53
+nns-app run work-vpn getent ahostsv4 git.corp.example
 ```
 
-Apple System Integrity Protection/hardened executables, apps using different
-socket APIs, child helper services and traffic without a native bind option
-may ignore this launcher and use ordinary host connectivity. SIP-protected
-tools also use the macOS resolver for hostnames; use numeric addresses or a
-compatible Homebrew client when private DNS matters. **Do not interpret
-`nns-app run` on macOS as secure or fail-closed isolation** until an OS-level
-interception and blocking backend has been implemented and verified.
-Start/stop may also send system network-change notifications because `utun`
-exists in the shared stack.
-
-Do not run `install_linux` on macOS: it is a Linux-only installer.
-The release provides OS-specific installers; `build.sh` generates **only the
-installer for its current OS**. Prebuilt macOS installers should be distributed
-for their target architectures, not cross-built on Linux. If you still
-have a standalone `nns-wg.sh` prototype running, stop it with that prototype's
-`down` command before starting the integrated backend (to avoid duplicating
-its VPN source address).
-
-The following full-featured VPN chaining, server, gateway and namespace
-sections document the **Linux implementation only**, unless explicitly noted.
+Stop or remove the environment with `nns-app stop work-vpn` or
+`nns-app remove work-vpn`. An app marked *started* with split routes
+ready is not necessarily able to reach its remote peer; check the handshake
+and application service separately.
 
 ## Capabilities
 
 | Feature | Description |
 | --- | --- |
 | Application isolation | Separate network namespace, veth, resolver, routing policy, and kill switch for each app |
-| VPN clients | OpenVPN 2.6+, WireGuard, and AmneziaWG; full- and split-tunnel IPv4 routes |
+| VPN clients | OpenVPN 2.6+, WireGuard, AmneziaWG, and AnyConnect/OpenConnect; full- and split-tunnel IPv4 routes |
 | Chaining | Route one VPN through another, or inherit a VPN connection without starting an inner tunnel |
 | Private DNS | Honor validated WireGuard `DNS =` and safe `resolvectl` hook declarations within the namespace |
 | Git integration | `git-via <app>` routes a repository's SSH transport through the selected app; `git-via -` resets it |
 | VPN servers | Host-egress OpenVPN and AmneziaWG; OpenVPN gateways with an upstream VPN exit |
+| Browser (web) clients | Per-client HTTPS CONNECT bridges with token authentication and `.nnsweb` bundles for the companion Chrome extension |
 | Remote networking | SSH-managed remote exits, managed clients, `.nnslink` bundles, optional Cloak/stunnel transports |
 | Operations | Inventory, status, external-IP/geolocation inspection, watchdogs, backups, and repair |
 
@@ -264,38 +131,6 @@ installed separately; DKMS is not required by the userspace implementation.
 **Prerequisites:** systemd, Linux network namespaces, IPv4 forwarding, iptables,
 root privileges for network administration, and appropriate SSH/sudo access for
 remote management. For Cloak, install `ck-server`/`ck-client` separately.
-
-## Quick start
-
-Create an application environment, import a profile, and run a program through
-that environment:
-
-```bash
-nns-app install work-vpn
-nns-app add work-vpn ~/work.conf   # .conf: WireGuard or AmneziaWG; .ovpn: OpenVPN; .oc: AnyConnect
-nns-app start work-vpn
-nns-app status work-vpn
-nns-app run work-vpn curl -4 https://api.ipify.org
-```
-
-On a fresh host the non-OpenVPN backend tools are add-ons: `nns-app add`
-tells you to run `nns-app --install wireguard` or
-`nns-app --install openconnect` when the matching binaries are missing.
-
-Run your normal program in place of `curl`. The command retains the configured
-application user's privileges and file access; only its network context changes.
-When the profile contains **only private IPv4 `AllowedIPs`**, a public IP probe
-will not work by design. Use the private destination instead:
-
-```bash
-nns-app run work-vpn ip route get 10.77.0.53
-nns-app run work-vpn getent ahostsv4 git.corp.example
-```
-
-Stop or remove the environment with `nns-app stop work-vpn` or
-`nns-app remove work-vpn`. An app marked *started* with split routes
-ready is not necessarily able to reach its remote peer; check the handshake
-and application service separately.
 
 ## Client workflows
 
@@ -872,6 +707,173 @@ not cross-compiled or included in this Linux-built archive). Both installers
 are in the repository root beside `build.sh`. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for trust boundaries, lifecycle invariants,
 resource ownership and test expectations.
+
+## Linux vs macOS feature compatibility
+
+The Linux and macOS backends are separate implementations. Linux feature
+behavior is carried over from 2.0; 2.2 added the AnyConnect/OpenConnect
+backend and 2.4 added browser (web) gateway clients. The macOS backend is an
+experimental client implementation, not a fork of the Linux modules.
+
+| Feature / command | Linux (systemd) | macOS (experimental) |
+| --- | --- | --- |
+| `install <app>`, `add <app> profile` | Supported | Supported for **WireGuard `.conf`**, **OpenVPN `.ovpn`** and **AnyConnect `.oc`** |
+| `start`, `stop`, `status`, `list`, `remove` | Supported (CLI self-elevates via a sudo prompt) | Supported; `start/stop/restart/recover` self-elevate via a sudo prompt |
+| `run <app> command` | General Linux network namespace | **Compatible unsandboxed IPv4 executables only**: DYLD interposition for TCP, plus native bind options for `ping`, `nc`, `ssh`/`scp`/`sftp`, `curl`, `dig` and `traceroute`. In-scope hostnames for `ping`/`nc`/`ssh`/`scp`/`sftp` are resolved via the per-app VPN resolver and substituted numerically, since SIP binaries ignore DYLD injection |
+| Host network impact | Host default route unchanged; namespace/veth/firewall infrastructure | Default route and DNS unchanged; **creates system-visible `utun` + interface-scoped route** |
+| VPN clients: WireGuard | Supported | Supported (`wireguard-go`, `wg`, `wg-quick strip`) |
+| VPN clients: OpenVPN | Supported | Experimental client (`openvpn --route-noexec`; inline certs only) |
+| VPN clients: AmneziaWG | Supported | Supported via `nns-app --install amnezia` (builds `awg` + `amneziawg-go` from pinned sources on the Mac) |
+| VPN clients: AnyConnect / OpenConnect | Supported (`openconnect`, generic backend: `anyconnect`, `nc`, `pulse`, `gp`, `fortinet`, `f5`, `array`) | Supported (`openconnect` + managed `utun`; cookie or inline credentials) |
+| Interactive gateway login (`oc-login`) | `nns-app oc-login <app>` stores a session cookie for unattended restarts | Supported |
+| Separate namespace / routing domain | True Linux `ip netns` | **No**: shared macOS kernel network stack |
+| Per-app routing | Namespace routes | `IP_BOUND_IF` + source IP + interface-scoped route for intercepted TCP; native source/interface binding for supported SIP tools |
+| DNS isolation | Namespace-specific resolver and NSS policy | Limited IPv4 A queries in injected `getaddrinfo()`, via optional VPN DNS; no host DNS changes |
+| DNS search domains, CNAME chains, IPv6/AAAA, DNS-over-TCP | Linux resolver behavior | Not fully implemented; DNS responses containing an A record supported |
+| UDP / ICMP / IPv6 app traffic | IPv4 UDP/ICMP via namespace; IPv6 policy depends on settings | No general routing or isolation. `ping`, `traceroute`, `nc` and `dig` work only through their native bind options; IPv6 is unsupported. |
+| `git-via <app|->` (SSH) | Supported | Supported for compatible **Homebrew OpenSSH**; Apple-protected SSH unsupported |
+| Git via HTTPS | `nns-app run <app> git ...` | Experimental with compatible Homebrew Git/curl and configured private DNS |
+| `myip` | Supported | Supported for host or app egress; app probe requires Internet via the tunnel |
+| `myloc` | Supported | Supported for host or app egress via `ip-api.com` (HTTPS fallback `ipwho.is`); app probe requires Internet via the tunnel |
+| VPN chaining, inherited networks, `set-via` | Supported | Not implemented |
+| Managed OpenVPN/AWG servers and gateways | Supported | Not implemented |
+| Browser (web) gateway clients | Supported (per-client HTTPS bridge) | Not implemented |
+| Remote exit, `.nnslink`, clients, export/revoke | Supported | Not implemented |
+| Backup/restore, repair, watchdog, timers | Supported | Not implemented; macOS has limited `recover` cleanup command |
+| Kill switch / network leak prevention | Namespace-based policy enforcement | **Not guaranteed**: SIP tools without a bind option and child processes can bypass the launcher |
+| Firewall modifications | Per-namespace/system integration | **None (no PF)** |
+| System DNS modifications | None; namespace-specific DNS | None; resolver hook only within compatible injected processes. SIP tools use the system resolver. |
+
+### macOS install and quick start
+
+The macOS installer is created on macOS, once per target architecture:
+`./build.sh` compiles `nns-run` and `libnnsbind.dylib`, then embeds the binaries
+and Darwin CLI in a **single executable `install_macos`** next to `build.sh`.
+Installing it requires no sources, compiler or build step. Homebrew is the
+prerequisite for runtime dependencies (`wireguard-go`, `wireguard-tools`,
+`openvpn`, Homebrew curl and OpenSSH), which `install_macos` installs when
+missing. `openconnect` is an on-demand add-on: `nns-app add` suggests
+`brew install openconnect` when an `.oc` profile needs it.
+
+macOS has no background watchdog (no launchd by design); when a VPN engine
+exits, `status`/`list` report the app as `STALE` and `nns-app run` /
+`git-via` **auto-restart it** before executing — falling back to an
+interactive sudo prompt when run/git have no cached credentials, with all
+status output on stderr so the git SSH channel is never corrupted. Privileged
+commands (`start`, `stop`, `restart`, `recover`, `--install amnezia`)
+self-elevate through a sudo prompt. WireGuard/AmneziaWG apps route by the
+profile `AllowedIPs`: destinations outside those networks (local VMs, LAN
+peers) connect directly while in-scope traffic rides the tunnel, and the
+profile `MTU` is honored on the utun instead of a fixed 1420. The Linux-built release ZIP contains `install_linux`;
+run `./build.sh` on your Mac to produce its platform-specific `install_macos`
+(do not copy a Linux or other-architecture binary in its place).
+
+WireGuard profiles need an IPv4 `[Interface] Address` and peer `AllowedIPs` that
+cover the private destination. OpenVPN profiles must be self-contained `.ovpn`
+files with inline certificates/keys (no `up`/`down` scripts); `start` runs
+`openvpn --route-noexec` so pulled routes do not replace the host default.
+Do not reuse the same tunnel IP for two managed instances.
+
+```bash
+# On macOS, only when the prebuilt install_macos is not already provided:
+./build.sh
+sudo ./install_macos
+nns-app --version
+
+nns-app install work-vpn
+nns-app add work-vpn ~/work-wg.conf    # or ~/work.ovpn, or ~/corp.oc
+# If profile DNS is absent, specify the reachable VPN resolver:
+nns-app dns work-vpn 10.3.1.1
+nns-app start work-vpn
+nns-app status work-vpn
+nns-app run work-vpn /opt/homebrew/opt/curl/bin/curl -4 -vk https://gitlab.example.internal/
+# SIP-protected tools receive their native bind option automatically.
+# Prefer numeric addresses: hostname lookup in these tools still uses the host resolver.
+nns-app run work-vpn ping -c 3 10.3.1.10
+nns-app run work-vpn nc -vz 10.3.1.10 22
+nns-app run work-vpn ssh user@10.3.1.10
+nns-app stop work-vpn
+```
+
+`install` creates a user-owned configuration directory under
+`~/Library/Application Support/nns-app/apps/`; `add` copies the profile with
+permissions `0600`. `start` brings up WireGuard (`wireguard-go`), OpenVPN or
+AnyConnect (`openconnect`), records the tunnel IPv4/`utun`, and adds **only**
+a route scoped to that interface. It does **not** execute profile shell
+hooks, change the unscoped default route, enable PF, create Unix groups, or
+modify host DNS. AnyConnect uses a generated nns-app hook in place of
+`vpnc-script`, so pushed routes stay interface-scoped and pushed DNS becomes
+the per-app resolver hint. Runtime metadata is under
+`/var/run/nns-app-macos/<uid>/`. `stop` removes the scoped route **before**
+closing the tunnel. If interrupted, `nns-app recover <app>` retries
+cleanup.
+
+`myip` and `myloc` are available without an app name for the host’s current
+egress, or with an app name to probe the selected tunnel. An app probe runs
+Homebrew `curl` through the same interposer and therefore only works when the
+profile’s `AllowedIPs` and VPN gateway permit Internet egress; a split-tunnel
+profile can resolve names and reach VPN hosts but has no public exit to report.
+`myloc` queries the free `ip-api.com` HTTP endpoint, falls back to the
+`ipwho.is` HTTPS endpoint when the primary is unreachable or rate-limited,
+and needs `python3` for normalization and formatting. `NNS_MYLOC_URL` and
+`NNS_MYLOC_FALLBACK_URLS` (space-separated, empty disables fallback) override
+the probe endpoints. The provider that last answered for a given egress
+(host or app) is remembered and tried first on later runs. App-scoped `myip`/`myloc` resolve only these fixed public probe
+names on the host and pass the numeric address to `curl --resolve`; this
+keeps a broken or unrouted private VPN resolver from blocking a public-exit
+diagnostic. Normal `nns-app run` hostname resolution is unchanged.
+
+`nns-app run` must be invoked **without sudo**. The C helper sets `IP_BOUND_IF`
+and binds the selected VPN IPv4 source on supported `connect()` sockets.
+The DNS hook intercepts `getaddrinfo()` and sends IPv4 A queries to the
+per-app VPN resolver, when configured. If no private DNS server is configured,
+non-numeric non-localhost hostname lookup fails rather than falling back to
+host DNS within compatible processes. It does not implement system-wide DNS,
+DNS search suffixes, DNS TCP fallback, or a universal DNS leak blocker.
+
+Apple SIP-protected platform binaries ignore `DYLD_INSERT_LIBRARIES`, so the
+launcher also understands the native bind switches of common network tools:
+`ping` and `nc` get `-b <utun>`, `ssh` gets `-b <vpn-ip>`, `scp`/`sftp` get
+`-o BindAddress=<vpn-ip>`, `curl` gets `--interface <utun>`, `wget` gets
+`--bind-address=<vpn-ip>`, `rsync` gets `--address=<vpn-ip>`, `dig` gets
+`-b <vpn-ip>`, `traceroute` gets `-s <vpn-ip>`, and `openssl s_client` gets
+`-bind <vpn-ip>:0`. These options make the tool's own socket use the
+interface-scoped route, which is why `nns-app run work-vpn /sbin/ping 10.3.1.10`
+works without injection. A bind or source option supplied by the user is
+preserved, and loopback/link-local/multicast destinations are left on the host
+stack. `ping6` and `traceroute6` are rejected because the backend is IPv4-only.
+Apple platform binaries without a known bind option (`host`, `nslookup`,
+`telnet`, most GUI apps) print a warning and still use ordinary host
+connectivity; set `NNS_BIND_QUIET=1` to hide that warning. Shell scripts that
+spawn commands, Network.framework clients, and child helpers are also unbound.
+
+For Git over SSH, use a compatible Homebrew OpenSSH binary rather than
+Apple's protected `/usr/bin/ssh`:
+
+```bash
+cd ~/src/private-repo
+git-via work-vpn
+git pull
+git-via -           # restore prior repository-local SSH command
+```
+
+Apple System Integrity Protection/hardened executables, apps using different
+socket APIs, child helper services and traffic without a native bind option
+may ignore this launcher and use ordinary host connectivity. SIP-protected
+tools also use the macOS resolver for hostnames; use numeric addresses or a
+compatible Homebrew client when private DNS matters. **Do not interpret
+`nns-app run` on macOS as secure or fail-closed isolation** until an OS-level
+interception and blocking backend has been implemented and verified.
+Start/stop may also send system network-change notifications because `utun`
+exists in the shared stack.
+
+Do not run `install_linux` on macOS: it is a Linux-only installer.
+The release provides OS-specific installers; `build.sh` generates **only the
+installer for its current OS**. Prebuilt macOS installers should be distributed
+for their target architectures, not cross-built on Linux. If you still
+have a standalone `nns-wg.sh` prototype running, stop it with that prototype's
+`down` command before starting the integrated backend (to avoid duplicating
+its VPN source address).
 
 License: GNU GPL v3.0 or later ([LICENSE](LICENSE)). Release-series highlights:
 [CHANGELOG.md](CHANGELOG.md).
