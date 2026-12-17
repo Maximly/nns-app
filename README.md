@@ -14,7 +14,7 @@ Unless noted, the workflows below document the Linux implementation; the
 feature-by-feature [Linux vs macOS comparison](#linux-vs-macos-feature-compatibility)
 is at the end of this file.
 
-**Current release:** 2.4.172 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
+**Current release:** 2.4.175 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
 
 ## Contents
 
@@ -643,6 +643,12 @@ bounded; failure restores the original MTU. Set `AUTO_MTU="off"` in
 `/etc/nns-app/<app>/<app>.cfg` to disable it; clear `TUN_MTU` and restart
 to return to profile defaults. The watchdog restarts failed backends with
 cooldowns and avoids restarting children while their upstream is offline.
+
+`status` escalates a persistently silent OpenVPN endpoint: when the watchdog
+has exhausted its retries, the handshake has never completed, and the endpoint
+host still answers ping from the host network, the health reads `UNREACHABLE`
+and the diagnosis points at a provider-side server rotation or re-key —
+download a fresh profile and run `nns-app add <app> <new-profile>`.
 
 If a WireGuard app resolves private names only intermittently while the
 tunnel service stays active and direct queries work from the host, check

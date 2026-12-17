@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.4.172 token when assembling install_linux. An unsubstituted value
+# 2.4.175 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.4.172"
+_nns_version="2.4.175"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -16847,6 +16847,37 @@ openvpn_status_diagnosis() {
     fi
 }
 
+# Endpoint-rotation heuristic for OpenVPN: the endpoint host answers ICMP
+# while the OpenVPN control channel has stayed silent long enough for the
+# watchdog to exhaust its retries. That combination is the signature of a
+# provider that moved or re-keyed the server, leaving the pinned profile
+# stale. Prints the escalated diagnosis, or nothing.
+openvpn_endpoint_rotation_diagnosis() {
+    local log_file=$1 watchdog_result=$2 watchdog_failures=$3 watchdog_limit=$4 app=$5
+    shift 5
+    local endpoint host port proto ip probes=0
+    if [[ "$watchdog_result" != cooldown ]] && (( watchdog_failures < watchdog_limit )); then
+        return 0
+    fi
+    grep -Eq 'TLS Error: TLS key negotiation failed' "$log_file" || return 0
+    for endpoint in "$@"; do
+        IFS='|' read -r host port proto <<<"$endpoint"
+        [[ -n "$host" ]] || continue
+        if [[ "$host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            ip=$host
+        else
+            ip=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}')
+        fi
+        [[ -n "$ip" ]] || continue
+        if ping -c 1 -W 1 "$ip" >/dev/null 2>&1; then
+            printf 'The VPN endpoint host (%s) answers ping, but the OpenVPN handshake has failed through the whole watchdog retry window: the server was likely moved or re-keyed. Download a fresh profile from the provider and run: nns-app add %s <new-profile>' "$ip" "$app"
+            return 0
+        fi
+        (( ++probes >= 3 )) && break
+    done
+    return 0
+}
+
 openconnect_status_diagnosis() {
     local log_file=$1
     # Only terminal markers are diagnosed. "Login failed." / "signer not
@@ -16898,7 +16929,7 @@ status_app() {
     local ns_pid vpn_pid ns_since vpn_since restarts
     local namespace_exists="no"
     local route_iface="" local_ip="" external_ip="" ping_ok="no"
-    local health="STOPPED" diagnosis=""
+    local health="STOPPED" diagnosis="" rotated_diagnosis=""
     local tmpdir ns_log vpn_log
     local endpoint_line endpoint_count=0
     local upstream_health="not applicable"
@@ -17029,6 +17060,22 @@ status_app() {
             inherit) diagnosis="The upstream route exists, but the inherited Internet data-path probe failed." ;;
             *) diagnosis="The tunnel exists, but the Internet data-path probe failed." ;;
         esac
+    fi
+
+    # Endpoint host answers ping while the OpenVPN control channel stayed
+    # silent through the whole watchdog retry window: the provider most
+    # likely rotated or re-keyed the server, so the pinned profile is stale.
+    if [[ "$type" == openvpn && "${TRANSPORT_TYPE:-direct}" == direct &&
+          "$runtime_via" == host &&
+          ( "$health" == STARTING || "$health" == OFFLINE ) &&
+          -n "$profile_file" && -f "$profile_file" ]]; then
+        rotated_diagnosis=$(openvpn_endpoint_rotation_diagnosis \
+            "$vpn_log" "$watchdog_result" "$watchdog_failures" "$watchdog_limit" \
+            "$app" $(profile_endpoints "$profile_file" 2>/dev/null || true))
+        if [[ -n "$rotated_diagnosis" ]]; then
+            health="UNREACHABLE"
+            diagnosis="$rotated_diagnosis"
+        fi
     fi
 
     if [[ "$runtime_via" != host ]]; then
