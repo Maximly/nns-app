@@ -532,4 +532,86 @@ kill "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" "$HTTP_PID" 2>/dev/null || true
 BRIDGE_PID=; HTTP_PID=
 
+# --- stale-unit and egress-rule regression guards ---------------------------
+# A gateway restart must only (re)start bridge units of active WEB clients;
+# tunnel or revoked clients must never revive stale units whose failing
+# teardown churns the shared web egress rule.
+gw=gwtest
+mkdir -p "$(gateway_clients_dir "$gw")/webok" \
+    "$(gateway_clients_dir "$gw")/webrev" \
+    "$(gateway_clients_dir "$gw")/ovpnclient"
+printf 'ACCESS="web"\nSTATUS="active"\n' >"$(gateway_client_dir "$gw" webok)/client.cfg"
+printf 'ACCESS="web"\nSTATUS="revoked"\n' >"$(gateway_client_dir "$gw" webrev)/client.cfg"
+printf 'ACCESS="openvpn"\nSTATUS="active"\n' >"$(gateway_client_dir "$gw" ovpnclient)/client.cfg"
+before_lines=$(wc -l <"$SYSTEMCTL_LOG" | tr -d ' ')
+gateway_web_units_restart "$gw"
+delta=$(tail -n +$((before_lines + 1)) "$SYSTEMCTL_LOG")
+grep -Fq 'systemctl restart nns-web@gwtest.webok.service' <<<"$delta" ||
+    fail 'active web client bridge was not restarted'
+grep -Fq 'ovpnclient' <<<"$delta" &&
+    fail 'tunnel client revived a stale bridge unit'
+grep -Fq 'webrev' <<<"$delta" &&
+    fail 'revoked client revived a stale bridge unit'
+
+# A stale bridge unit (not a web client, or revoked) must disable itself
+# instead of dying in a restart loop. (No subshells here: with `set -e`,
+# bash 3.2 propagates an `exit` inside `( ) || true` to the parent.)
+load_gateway_cfg() { :; }
+gateway_client_load() {
+    ACCESS=$mode
+    [[ "$mode" == revoked ]] && STATUS=revoked || STATUS=active
+}
+die() { return 1; }
+for mode in openvpn revoked; do
+    before_lines=$(wc -l <"$SYSTEMCTL_LOG" | tr -d ' ')
+    web_up_exec 'hidemy-mob.alphone' 2>/dev/null || true
+    delta=$(tail -n +$((before_lines + 1)) "$SYSTEMCTL_LOG")
+    grep -Fq 'systemctl disable --now nns-web@hidemy-mob.alphone.service' <<<"$delta" ||
+        fail "stale web unit ($mode) did not self-disable"
+done
+mode=web
+before_lines=$(wc -l <"$SYSTEMCTL_LOG" | tr -d ' ')
+web_up_exec 'hidemy-mob.alphone' 2>/dev/null || true
+delta=$(tail -n +$((before_lines + 1)) "$SYSTEMCTL_LOG")
+grep -Fq 'disable --now' <<<"$delta" &&
+    fail 'active web client bridge self-disabled'
+
+# The web egress check must notice a missing policy rule or a missing
+# upstream-ns web chain, and stay silent when everything is present.
+# A fake `ip` in PATH responds to the exact probes the function issues.
+mkdir -p "$(dirname "$(gateway_runtime_file "$gw")")" "$TEST_TMP/bin"
+printf 'UPSTREAM_NS_RUNTIME=nns-x\n' >"$(gateway_runtime_file "$gw")"
+cat >"$TEST_TMP/bin/ip" <<'EOF_FAKE_IP'
+#!/bin/bash
+case "$*" in
+    *'route show table'*) echo 'default via 10.0.0.1 dev veth0 metric 10' ;;
+    *'rule show'*)
+        if [[ "${RULE_PRESENT:-1}" == 1 ]]; then
+            printf '12001:\tfrom all fwmark 0x6e7355f1 lookup 22001\n'
+        fi ;;
+    *'netns exec'*)
+        if [[ "${CHAIN_PRESENT:-1}" == 1 ]]; then
+            echo '-N NGNabcFW'
+            exit 0
+        fi
+        exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF_FAKE_IP
+chmod +x "$TEST_TMP/bin/ip"
+(
+    export PATH="$TEST_TMP/bin:$PATH"
+    export ROUTE_TABLE=22001 HOST_FWD_CHAIN=NGHabcF
+    export RULE_PRESENT=1 CHAIN_PRESENT=1
+    unset -f ip
+    gateway_web_egress_rules_missing "$gw" &&
+        fail 'healthy web egress reported missing'
+    export RULE_PRESENT=0
+    gateway_web_egress_rules_missing "$gw" ||
+        fail 'missing policy rule not detected'
+    export RULE_PRESENT=1 CHAIN_PRESENT=0
+    gateway_web_egress_rules_missing "$gw" ||
+        fail 'missing upstream-ns web chain not detected'
+)
+
 printf 'Web gateway client lifecycle and bridge tests passed.\n'

@@ -14,7 +14,7 @@ Unless noted, the workflows below document the Linux implementation; the
 feature-by-feature [Linux vs macOS comparison](#linux-vs-macos-feature-compatibility)
 is at the end of this file.
 
-**Current release:** 2.4.175 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
+**Current release:** 2.4.177 · **License:** GPL-3.0-or-later · **Platforms:** Linux with systemd (Ubuntu and Fedora tested); experimental macOS WireGuard/OpenVPN/AnyConnect client · **Network stack:** IPv4
 
 ## Contents
 

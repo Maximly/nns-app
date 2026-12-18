@@ -354,6 +354,11 @@ gateway_web_units_restart() {
     for cdir in "$(gateway_clients_dir "$gateway")"/*; do
         [[ -f "$cdir/client.cfg" ]] || continue
         client=$(basename "$cdir")
+        gateway_client_load "$gateway" "$client" 2>/dev/null || continue
+        # Only active web clients own a bridge unit. Restarting a unit for
+        # a tunnel or revoked client revives a stale service whose failing
+        # start teardown would churn the shared web egress rule.
+        [[ "${ACCESS:-openvpn}" == web && "${STATUS:-}" == active ]] || continue
         unit="nns-web@${gateway}.${client}.service"
         # A disabled unit for an ACTIVE web client is a broken state the
         # enable-at-add should have prevented: repair it instead of
@@ -614,10 +619,29 @@ gateway_web_data_plane_verify() {
     return 1
 }
 
+# Returns 0 when the web egress plumbing is incomplete: the policy rule is
+# gone, the policy table has no route, or the upstream namespace lost its
+# web forward chain. Each can vanish without the deep data-plane checks
+# tripping (a stale bridge teardown, a manual rule deletion), leaving
+# running bridges leaking through the host uplink.
+gateway_web_egress_rules_missing() {
+    local gateway=$1 upstream_ns web_fwd
+    [[ -f "$(gateway_runtime_file "$gateway")" ]] || return 0
+    ip route show table "$ROUTE_TABLE" 2>/dev/null | grep -Fq 'default via' || return 0
+    ip rule show | grep -Fq "fwmark $(printf '0x%x' "$(gateway_web_mark)")" || return 0
+    upstream_ns=$(runtime_read_value "$(gateway_runtime_file "$gateway")" \
+        UPSTREAM_NS_RUNTIME 2>/dev/null || true)
+    [[ -n "$upstream_ns" ]] || return 0
+    web_fwd="NGN$(gateway_web_names_hex)FW"
+    ip netns exec "$upstream_ns" iptables -w -t filter -S "$web_fwd" >/dev/null 2>&1 ||
+        return 0
+    return 1
+}
+
 # systemd timer entry point: reconcile an enabled gateway's web data plane.
 web_check_exec() {
     require_root
-    local gateway=$1 cdir client port listening
+    local gateway=$1 cdir client port listening web_client_seen=0
     validate_gateway_name "$gateway"
     [[ -f "$(gateway_cfg_file "$gateway")" ]] || return 0
     load_gateway_cfg "$gateway"
@@ -627,6 +651,7 @@ web_check_exec() {
         client=$(basename "$cdir")
         gateway_client_load "$gateway" "$client" 2>/dev/null || continue
         [[ "${ACCESS:-openvpn}" == web && "${STATUS:-}" == active ]] || continue
+        web_client_seen=1
         port=${WEB_PORT:-}
         [[ "$port" =~ ^[0-9]+$ ]] || continue
         gateway_web_firewall_up "$gateway" "$port"
@@ -652,6 +677,14 @@ s.close()' "$port")
     if [[ "${VIA_APP:-host}" == host ]]; then
         return 0
     fi
+    # Restore the web egress rule and upstream-ns chains without a full
+    # gateway restart (which would drop connected VPN clients).
+    if [[ "${web_client_seen:-0}" == 1 ]] &&
+       gateway_web_egress_rules_missing "$gateway"; then
+        warn "Gateway '$gateway' web egress rules are missing; restoring the web data plane."
+        gateway_web_data_plane_down "$gateway" || true
+        gateway_web_data_plane_up "$gateway" || true
+    fi
     # Verify; re-apply the web rules only when a repair actually happened
     # (healthy ticks must not flush and rebuild the chains every minute).
     if gateway_web_data_plane_verify "$gateway"; then
@@ -666,10 +699,20 @@ web_up_exec() {
     web_parse_instance "$instance"
     load_gateway_cfg "$WEB_INSTANCE_GATEWAY"
     gateway_client_load "$WEB_INSTANCE_GATEWAY" "$WEB_INSTANCE_CLIENT"
-    [[ "${ACCESS:-openvpn}" == web ]] ||
+    if [[ "${ACCESS:-openvpn}" != web ]]; then
+        warn "Stale web bridge unit for '$WEB_INSTANCE_CLIENT' (not a web client); disabling it."
+        systemctl disable --now \
+            "nns-web@${WEB_INSTANCE_GATEWAY}.${WEB_INSTANCE_CLIENT}.service" \
+            2>/dev/null || true
         die "Client '$WEB_INSTANCE_CLIENT' is not a web client."
-    [[ "${STATUS:-}" == active ]] ||
+    fi
+    if [[ "${STATUS:-}" != active ]]; then
+        warn "Stale web bridge unit for '$WEB_INSTANCE_CLIENT' (revoked client); disabling it."
+        systemctl disable --now \
+            "nns-web@${WEB_INSTANCE_GATEWAY}.${WEB_INSTANCE_CLIENT}.service" \
+            2>/dev/null || true
         die "Client '$WEB_INSTANCE_CLIENT' is revoked; the web bridge cannot start."
+    fi
     port=${WEB_PORT:-}
     [[ "$port" =~ ^[0-9]+$ ]] ||
         die "Client '$WEB_INSTANCE_CLIENT' has no web port; rotate or re-add it."
