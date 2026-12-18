@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.4.178 token when assembling install_linux. An unsubstituted value
+# 2.4.179 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.4.178"
+_nns_version="2.4.179"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -874,6 +874,25 @@ upstream_tunnel_mtu() {
 }
 
 
+# nns-online@<app> proves the VPN data path when it starts (wait_online),
+# stays active afterwards (RemainAfterExit=yes), and is stopped with the
+# VPN unit (BindsTo). A fresh activation is trustworthy evidence, so
+# dependent gateways can skip repeating the external connectivity probes
+# wait_online would run again seconds later. The age limit bounds the
+# staleness window after a silent server-side tunnel death; anything
+# outside it falls back to the full probe.
+online_unit_fresh() {
+    local app=$1 max_age=${2:-60} active_ts ts now
+    systemctl is-active --quiet "nns-online@${app}.service" || return 1
+    active_ts=$(systemctl show "nns-online@${app}.service" \
+        -p ActiveEnterTimestamp --value 2>/dev/null || true)
+    [[ -n "$active_ts" ]] || return 1
+    ts=$(date -d "$active_ts" +%s 2>/dev/null || true)
+    [[ "$ts" =~ ^[0-9]+$ ]] || return 1
+    now=$(date +%s)
+    (( now - ts >= 0 && now - ts <= max_age ))
+}
+
 ensure_upstream_ready() {
     local child=$1 upstream=$2 data
     [[ "$upstream" != host ]] || return 0
@@ -886,6 +905,14 @@ ensure_upstream_ready() {
 
     data=$(upstream_tunnel_iface "$upstream" 2>/dev/null || true)
     [[ -n "$data" ]] || die "Upstream app '$upstream' has no active tunnel route."
+
+    # The online unit proved this exact data path moments ago (gateways are
+    # ordered after it); a fresh activation skips the duplicate probes.
+    # A stopped/restarted or stale unit falls through to wait_online.
+    if online_unit_fresh "$upstream" 60; then
+        printf '%s\n' "$data"
+        return 0
+    fi
 
     if ! ( wait_online "$upstream" 3 ); then
         die "Upstream VPN data path for '$upstream' is offline."

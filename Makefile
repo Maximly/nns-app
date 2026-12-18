@@ -33,6 +33,7 @@ ifeq ($(shell uname -s),Linux)
 	./tests/test-amneziawg.sh
 	./tests/test-anyconnect.sh
 	./tests/test-endpoint-rotation.sh
+	./tests/test-boot-readiness.sh
 	./tests/test-awg-server.sh
 	./tests/test-split-tunnel.sh
 	./tests/test-split-dns.sh
@@ -42,6 +43,7 @@ else
 	./macos/tests/test-static.sh
 	./tests/test-anyconnect.sh
 	./tests/test-endpoint-rotation.sh
+	./tests/test-boot-readiness.sh
 endif
 
 test-macos:
