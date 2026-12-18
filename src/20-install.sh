@@ -301,6 +301,7 @@ Requires=nns-openvpn@%i.service
 After=nns-openvpn@%i.service
 BindsTo=nns-openvpn@%i.service
 PartOf=nns-openvpn@%i.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -317,7 +318,6 @@ ExecStartPost=/usr/local/sbin/nns_app.sh _restart-gateways %i
 # the app even when openvpn recovers on its own later.
 Restart=on-failure
 RestartSec=30s
-StartLimitIntervalSec=0
 TimeoutStartSec=120s
 
 [Install]

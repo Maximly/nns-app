@@ -80,9 +80,9 @@ if [[ "$(uname -s)" == Darwin && "${NNS_APP_SOURCE_ONLY:-0}" != 1 ]]; then
 fi
 
 # Sole source of truth is the repo-root VERSION file. build.sh substitutes the
-# 2.4.177 token when assembling install_linux. An unsubstituted value
+# 2.4.178 token when assembling install_linux. An unsubstituted value
 # still contains "@", which triggers the source-tree file lookup.
-_nns_version="2.4.177"
+_nns_version="2.4.178"
 if [[ "$_nns_version" == *@* ]]; then
     _nns_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     if [[ -f "$_nns_dir/VERSION" ]]; then
@@ -1233,6 +1233,7 @@ Requires=nns-openvpn@%i.service
 After=nns-openvpn@%i.service
 BindsTo=nns-openvpn@%i.service
 PartOf=nns-openvpn@%i.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -1249,7 +1250,6 @@ ExecStartPost=/usr/local/sbin/nns_app.sh _restart-gateways %i
 # the app even when openvpn recovers on its own later.
 Restart=on-failure
 RestartSec=30s
-StartLimitIntervalSec=0
 TimeoutStartSec=120s
 
 [Install]
